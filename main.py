@@ -4,15 +4,15 @@ import re
 import difflib
 import time
 import random
+import uuid
 import logging
 import sqlite3
 import threading
 import http.server
 import asyncio
-import traceback
 import calendar
 from datetime import datetime, timedelta, timezone
-from typing import Optional, List, Dict, Any, Tuple
+from typing import Optional, List
 from urllib.parse import urlparse, quote
 
 import requests
@@ -251,43 +251,70 @@ _GROUP_STATE_KEY = "_group_state"
 
 def _load_group_state() -> dict:
     """Load group state from persistent store."""
-    return load_json("_group_state", {"groups": {}, "stopped": []})
+    return load_json("_group_state", {"groups": {}, "stopped": [], "removed_env": []})
 
 def _save_group_state(state: dict):
     save_json("_group_state", state)
 
-def _group_add(chat_id: int, title: str = ""):
+def _group_add(chat_id: int, title: str = "", chat_type: str = ""):
     state = _load_group_state()
     groups = state.setdefault("groups", {})
-    groups[str(chat_id)] = {"title": title, "added": now_ist().strftime("%Y-%m-%d %H:%M")}
-    # Remove from stopped list if it was there
-    stopped = state.setdefault("stopped", [])
-    if chat_id in stopped: stopped.remove(chat_id)
+    groups[str(chat_id)] = {
+        "title": title,
+        "type": chat_type or groups.get(str(chat_id), {}).get("type", "unknown"),
+        "added": now_ist().strftime("%Y-%m-%d %H:%M"),
+    }
+    stopped = {str(x) for x in state.setdefault("stopped", [])}
+    stopped.discard(str(chat_id))
+    state["stopped"] = sorted(stopped)
+    # Re-adding an environment source explicitly restores it.
+    state["removed_env"] = [x for x in state.setdefault("removed_env", []) if str(x) != str(chat_id)]
     _save_group_state(state)
+
 
 def _group_remove(chat_id: int):
     state = _load_group_state()
     state.setdefault("groups", {}).pop(str(chat_id), None)
-    stopped = state.setdefault("stopped", [])
-    if chat_id in stopped: stopped.remove(chat_id)
+    state["stopped"] = [x for x in state.setdefault("stopped", []) if str(x) != str(chat_id)]
+    removed_env = {str(x) for x in state.setdefault("removed_env", [])}
+    if str(chat_id) in {str(x) for x in WATCHED_GROUP_IDS}:
+        removed_env.add(str(chat_id))
+    state["removed_env"] = sorted(removed_env)
     _save_group_state(state)
+
 
 def _group_start(chat_id: int):
     state = _load_group_state()
-    stopped = state.setdefault("stopped", [])
-    if chat_id in stopped: stopped.remove(chat_id)
+    state["stopped"] = [x for x in state.setdefault("stopped", []) if str(x) != str(chat_id)]
+    state["removed_env"] = [x for x in state.setdefault("removed_env", []) if str(x) != str(chat_id)]
     _save_group_state(state)
+
 
 def _group_stop(chat_id: int):
     state = _load_group_state()
-    stopped = state.setdefault("stopped", [])
-    if chat_id not in stopped: stopped.append(chat_id)
+    stopped = {str(x) for x in state.setdefault("stopped", [])}
+    stopped.add(str(chat_id))
+    state["stopped"] = sorted(stopped)
     _save_group_state(state)
 
-def _is_group_stopped(chat_id: int) -> bool:
-    state = _load_group_state()
-    return chat_id in state.get("stopped", [])
 
+def _is_group_stopped(chat_id: int) -> bool:
+    """Return True when auto-indexing is paused for this chat."""
+    state = _load_group_state()
+    stopped = {str(item) for item in state.get("stopped", [])}
+    return str(chat_id) in stopped
+
+
+def _group_is_watched(chat_id: int) -> bool:
+    """Only index explicitly configured source chats; never ingest every chat by accident."""
+    if _is_group_stopped(chat_id):
+        return False
+    state = _load_group_state()
+    dynamic_groups = state.get("groups", {})
+    removed_env = {str(item) for item in state.get("removed_env", [])}
+    configured_ids = {str(item) for item in WATCHED_GROUP_IDS if str(item) not in removed_env}
+    configured_ids.update(str(item) for item in dynamic_groups.keys())
+    return str(chat_id) in configured_ids
 
 
 
@@ -660,6 +687,598 @@ def get_omdb_search(query, year=None):
         return data
     except: return []
 
+def get_tmdb_search_candidates(query, year=None, media_type="movie", limit=6):
+    """Return real TMDB search candidates; never infer a movie from AI text."""
+    if not TMDB_API:
+        return []
+    try:
+        endpoint = "tv" if media_type == "tv" else "movie"
+        params = {"api_key": TMDB_API, "query": query, "include_adult": "false", "page": 1}
+        response = requests.get(f"https://api.themoviedb.org/3/search/{endpoint}", params=params, timeout=8)
+        response.raise_for_status()
+        rows = response.json().get("results", [])
+        out = []
+        for item in rows:
+            date = item.get("first_air_date" if endpoint == "tv" else "release_date", "") or ""
+            item_year = date[:4]
+            if year and item_year and not _year_close_enough(year, item_year, tolerance=0):
+                continue
+            title = item.get("name" if endpoint == "tv" else "title") or item.get("original_name" if endpoint == "tv" else "original_title")
+            if not title:
+                continue
+            item["_display_title"] = title
+            item["_year"] = item_year or "N/A"
+            item["_media_type"] = endpoint
+            out.append(item)
+        if not out and year:
+            # TMDB release dates can differ by a day/region/year boundary;
+            # retry without the year filter, then allow only a 1-year variance.
+            retry = get_tmdb_search_candidates(query, None, media_type, limit * 2)
+            out = [x for x in retry if x.get("_year") and _year_close_enough(year, x.get("_year"), tolerance=1)]
+        return out[:limit]
+    except Exception as exc:
+        print(f"[TMDB SEARCH] {exc}")
+        return []
+
+
+def get_tmdb_card_data(tmdb_id, media_type="movie"):
+    """Convert a selected TMDB record to the common OMDb-shaped movie card."""
+    if not TMDB_API:
+        return None
+    try:
+        base = f"https://api.themoviedb.org/3/{media_type}/{int(tmdb_id)}"
+        params = {"api_key": TMDB_API}
+        detail_r = requests.get(base, params=params, timeout=8)
+        detail_r.raise_for_status()
+        detail = detail_r.json()
+        credits_r = requests.get(base + "/credits", params=params, timeout=8)
+        credits = credits_r.json() if credits_r.ok else {}
+        crew = credits.get("crew", [])
+        directors = [x.get("name") for x in crew if x.get("job") == "Director" and x.get("name")]
+        cast = [x.get("name") for x in credits.get("cast", [])[:5] if x.get("name")]
+        date = detail.get("release_date" if media_type == "movie" else "first_air_date", "") or ""
+        title = detail.get("title" if media_type == "movie" else "name") or "Unknown"
+        poster_path = detail.get("poster_path")
+        return {
+            "Response": "True", "Title": title, "Year": date[:4] or "N/A",
+            "imdbRating": f"{float(detail.get('vote_average') or 0):.1f}",
+            "imdbVotes": str(detail.get("vote_count") or 0),
+            "Genre": ", ".join(g.get("name", "") for g in detail.get("genres", []) if g.get("name")) or "N/A",
+            "Runtime": (f"{detail.get('runtime')} min" if detail.get("runtime") else "N/A"),
+            "Director": ", ".join(directors) or "N/A", "Actors": ", ".join(cast) or "N/A",
+            "Plot": detail.get("overview") or "N/A", "Language": (detail.get("original_language") or "N/A").upper(),
+            "Poster": (f"https://image.tmdb.org/t/p/w500{poster_path}" if poster_path else "N/A"),
+            "imdbID": detail.get("imdb_id") or "", "Type": media_type,
+            "Awards": "N/A", "Rated": "N/A", "BoxOffice": "N/A", "Ratings": [],
+        }
+    except Exception as exc:
+        print(f"[TMDB DETAIL] {exc}")
+        return None
+
+
+
+def get_tmdb_tv_search_candidates(query, year=None, limit=8):
+    """Search TMDB TV catalogue; results are real records, not AI-invented titles."""
+    if not TMDB_API or not query.strip():
+        return []
+    try:
+        params = {"api_key": TMDB_API, "query": query.strip(), "include_adult": "false", "page": 1}
+        response = requests.get("https://api.themoviedb.org/3/search/tv", params=params, timeout=8)
+        response.raise_for_status()
+        rows = response.json().get("results", [])
+        out = []
+        for item in rows:
+            date = item.get("first_air_date") or ""
+            item_year = date[:4]
+            if year and item_year and not _year_close_enough(year, item_year, tolerance=0):
+                continue
+            title = item.get("name") or item.get("original_name")
+            if not title:
+                continue
+            item["_display_title"] = title
+            item["_year"] = item_year or "N/A"
+            out.append(item)
+        if not out and year:
+            retry = get_tmdb_tv_search_candidates(query, None, limit * 2)
+            out = [x for x in retry if x.get("_year") and _year_close_enough(year, x.get("_year"), tolerance=1)]
+        return out[:limit]
+    except Exception as exc:
+        print(f"[TMDB TV SEARCH] {exc}")
+        return []
+
+
+def get_tmdb_tv_details(tv_id):
+    """Fetch authoritative series metadata and season list from TMDB."""
+    if not TMDB_API:
+        return None
+    try:
+        response = requests.get(
+            f"https://api.themoviedb.org/3/tv/{int(tv_id)}",
+            params={"api_key": TMDB_API, "language": "en-US"}, timeout=8
+        )
+        response.raise_for_status()
+        return response.json()
+    except Exception as exc:
+        print(f"[TMDB TV DETAIL] {exc}")
+        return None
+
+
+def get_tmdb_tv_similar(tv_id):
+    if not TMDB_API:
+        return []
+    try:
+        response = requests.get(
+            f"https://api.themoviedb.org/3/tv/{int(tv_id)}/similar",
+            params={"api_key": TMDB_API, "language": "en-US", "page": 1}, timeout=8
+        )
+        response.raise_for_status()
+        return response.json().get("results", [])[:8]
+    except Exception as exc:
+        print(f"[TMDB TV SIMILAR] {exc}")
+        return []
+
+
+def get_tmdb_tv_watch_providers(tv_id):
+    if not TMDB_API:
+        return None
+    try:
+        response = requests.get(
+            f"https://api.themoviedb.org/3/tv/{int(tv_id)}/watch/providers",
+            params={"api_key": TMDB_API}, timeout=8
+        )
+        response.raise_for_status()
+        return response.json().get("results", {}).get("IN")
+    except Exception as exc:
+        print(f"[TMDB TV PROVIDERS] {exc}")
+        return None
+
+
+def get_tmdb_tv_season(tv_id, season_number):
+    if not TMDB_API:
+        return None
+    try:
+        response = requests.get(
+            f"https://api.themoviedb.org/3/tv/{int(tv_id)}/season/{int(season_number)}",
+            params={"api_key": TMDB_API, "language": "en-US"}, timeout=8
+        )
+        response.raise_for_status()
+        return response.json()
+    except Exception as exc:
+        print(f"[TMDB TV SEASON] {exc}")
+        return None
+
+
+_TV_GENRES = {
+    "action": 10759, "adventure": 10759, "animation": 16, "comedy": 35,
+    "crime": 80, "documentary": 99, "drama": 18, "family": 10751,
+    "kids": 10762, "mystery": 9648, "news": 10763, "reality": 10764,
+    "sci-fi": 10765, "scifi": 10765, "fantasy": 10765, "thriller": "80|9648", "soap": 10766,
+    "talk": 10767, "war": 10768, "western": 37,
+}
+
+
+def get_tmdb_tv_discover(genre=None, page=1):
+    if not TMDB_API:
+        return []
+    try:
+        params = {
+            "api_key": TMDB_API, "language": "en-US", "sort_by": "popularity.desc",
+            "include_adult": "false", "page": max(1, int(page)), "vote_count.gte": 30,
+        }
+        genre_id = _TV_GENRES.get((genre or "").strip().lower())
+        if genre_id:
+            params["with_genres"] = str(genre_id)
+        response = requests.get("https://api.themoviedb.org/3/discover/tv", params=params, timeout=8)
+        response.raise_for_status()
+        return response.json().get("results", [])[:10]
+    except Exception as exc:
+        print(f"[TMDB TV DISCOVER] {exc}")
+        return []
+
+
+async def _send_series_card(message, context, tv_id, user=None):
+    """Render a series hub with paginated season navigation."""
+    detail = await asyncio.to_thread(get_tmdb_tv_details, tv_id)
+    if not detail:
+        await message.reply_text("❌ Series details load nahi hue. TMDB_API check karo.")
+        return
+    title = detail.get("name") or detail.get("original_name") or "Unknown Series"
+    year = (detail.get("first_air_date") or "")[:4] or "N/A"
+    seasons = [x for x in detail.get("seasons", []) if int(x.get("season_number", 0)) >= 0]
+    total_eps = sum(int(x.get("episode_count") or 0) for x in seasons)
+    genres = ", ".join(x.get("name", "") for x in detail.get("genres", []) if x.get("name")) or "N/A"
+    networks = ", ".join(x.get("name", "") for x in detail.get("networks", [])[:3] if x.get("name")) or "N/A"
+    countries = ", ".join(detail.get("origin_country", [])[:3]) or "N/A"
+    runtime = ", ".join(str(x) for x in detail.get("episode_run_time", [])[:3])
+    runtime = f"{runtime} min/ep" if runtime else "N/A"
+    status = detail.get("status") or "N/A"
+    rating = detail.get("vote_average")
+    rating_line = f"⭐ *TMDB:* `{float(rating):.1f}/10`  ·  🗳 `{int(detail.get('vote_count') or 0):,}` votes" if rating is not None else "⭐ *TMDB:* N/A"
+    overview = (detail.get("overview") or "No official overview available.").strip()
+    if len(overview) > 520:
+        overview = overview[:517].rsplit(" ", 1)[0] + "..."
+    caption = (
+        f"📺 *{title}*  ·  `{year}`\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"{rating_line}\n"
+        f"🎭 `{genres}`\n"
+        f"📚 *Seasons:* `{len(seasons)}`  ·  *Episodes:* `{total_eps}`\n"
+        f"📡 *Status:* `{status}`\n"
+        f"⏱ *Runtime:* `{runtime}`\n"
+        f"🌍 *Origin:* `{countries}`\n"
+        f"🏢 *Network:* `{networks}`\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"📝 *Story*\n{overview}\n\n"
+        f"👇 *Choose a season to explore episodes*\n"
+        f"_Series information sourced from TMDB. File availability is checked separately in the Telegram index._"
+    )
+    if len(caption) > 1024:
+        caption = caption[:1021] + "..."
+    keyboard = _series_season_keyboard(tv_id, seasons, 0, title)
+    poster_path = detail.get("poster_path") or detail.get("backdrop_path")
+    poster = f"https://image.tmdb.org/t/p/w500{poster_path}" if poster_path else None
+    if poster:
+        try:
+            await message.reply_photo(photo=poster, caption=caption, parse_mode="Markdown", reply_markup=keyboard)
+            return
+        except Exception as exc:
+            print(f"[SERIES POSTER] {exc}")
+    await message.reply_text(caption, parse_mode="Markdown", reply_markup=keyboard)
+
+
+def _series_season_keyboard(tv_id, seasons, page, title=None):
+    page_size = 8
+    start = page * page_size
+    subset = seasons[start:start + page_size]
+    rows = []
+    row = []
+    for season in subset:
+        num = int(season.get("season_number", 0))
+        label = "🎞 Specials" if num == 0 else f"📺 Season {num}"
+        row.append(InlineKeyboardButton(f"{label} · {season.get('episode_count', 0)} eps", callback_data=f"ser_season_{tv_id}_{num}"))
+        if len(row) == 2:
+            rows.append(row); row = []
+    if row:
+        rows.append(row)
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton("⬅️ Previous", callback_data=f"ser_page_{tv_id}_{page-1}"))
+    if start + page_size < len(seasons):
+        nav.append(InlineKeyboardButton("Next ➡️", callback_data=f"ser_page_{tv_id}_{page+1}"))
+    if nav:
+        rows.append(nav)
+    rows.append([
+        InlineKeyboardButton("✨ Similar Series", callback_data=f"ser_similar_{tv_id}"),
+        InlineKeyboardButton("📡 Where to Watch", callback_data=f"ser_watch_{tv_id}"),
+    ])
+    if title:
+        trailer_url = "https://www.youtube.com/results?search_query=" + quote(title + " official trailer")
+        rows.append([InlineKeyboardButton("▶️ Official Trailer Search", url=trailer_url)])
+    rows.append([InlineKeyboardButton("🔄 Refresh series info", callback_data=f"ser_open_{tv_id}")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def series_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if is_banned(update.effective_user.id):
+        await update.message.reply_text("🚫 You are banned.")
+        return
+    register_user(update.effective_user)
+    if is_maintenance() and not is_admin(update.effective_user.id):
+        await update.message.reply_text("🚧 Maintenance mode.")
+        return
+    if not TMDB_API:
+        await update.message.reply_text("⚠️ TMDB_API set karo. Series search ke liye TMDB required hai.")
+        return
+    query = " ".join(context.args).strip() if context.args else ""
+    if not query:
+        await update.message.reply_text(
+            "📺 *WEB SERIES HUB*\n\n"
+            "Search: `/series Mirzapur`\n"
+            "Episode file: `/episode Mirzapur S02E05`\n"
+            "Genre picks: `/series suggest thriller`\n"
+            "Popular: `/series trending`\n\n"
+            "_Official series, seasons and episode details are fetched from TMDB._",
+            parse_mode="Markdown"
+        )
+        return
+    parts = query.split()
+    if parts[0].lower() in ("suggest", "trending", "popular", "recommend"):
+        genre = " ".join(parts[1:]).strip()
+        if genre and genre.lower() not in _TV_GENRES:
+            await update.message.reply_text("Genre supported: action, animation, comedy, crime, documentary, drama, family, mystery, sci-fi, war.")
+            return
+        rows = await asyncio.to_thread(get_tmdb_tv_discover, genre, 1)
+        if not rows:
+            await update.message.reply_text("❌ Series suggestions load nahi hui. TMDB_API check karo.")
+            return
+        title = f"📺 *{'Trending' if not genre else genre.title() + ' Series'}*\n_Real TMDB catalogue results · sorted by popularity_\n\n"
+        keyboard = []
+        for item in rows[:10]:
+            name = item.get("name") or item.get("original_name") or "Unknown"
+            yr = (item.get("first_air_date") or "")[:4] or "N/A"
+            rating = float(item.get("vote_average") or 0)
+            title += f"• *{name}* (`{yr}`) · ⭐ `{rating:.1f}`\n"
+            keyboard.append([InlineKeyboardButton(f"📺 {name[:42]} ({yr})", callback_data=f"ser_open_{item['id']}")])
+        await update.message.reply_text(title, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(keyboard))
+        return
+    title_only, year = _extract_year(query)
+    title_only = re.sub(r"\b(?:web\s*series|series|tv\s*show|show)\b", "", title_only, flags=re.I).strip()
+    title_only = re.sub(r"\bS\d{1,2}E\d{1,3}\b", "", title_only, flags=re.I).strip()
+    rows = await asyncio.to_thread(get_tmdb_tv_search_candidates, title_only, year, 8)
+    if not rows:
+        await update.message.reply_text(f"❌ TMDB par '{title_only}' ki matching series nahi mili. Spelling ya year check karo.")
+        return
+    if len(rows) == 1:
+        await _send_series_card(update.message, context, rows[0]["id"], update.effective_user)
+        return
+    keyboard = []
+    for item in rows:
+        name = item.get("_display_title") or item.get("name") or "Unknown"
+        yr = item.get("_year") or "N/A"
+        keyboard.append([InlineKeyboardButton(f"📺 {name[:42]} ({yr})", callback_data=f"ser_open_{item['id']}")])
+    await update.message.reply_text(
+        f"🔎 *'{title_only}' ke matching series mili hain.*\nSahi series select karo:",
+        parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(keyboard)
+    )
+
+
+async def series_open_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer("📺 Loading verified series details...")
+    try:
+        tv_id = int(query.data.rsplit("_", 1)[1])
+    except ValueError:
+        return
+    await _send_series_card(query.message, context, tv_id, query.from_user)
+
+
+async def series_similar_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer("✨ Similar series load ho rahi hain...")
+    try:
+        tv_id = int(query.data.rsplit("_", 1)[1])
+    except ValueError:
+        return
+    rows = await asyncio.to_thread(get_tmdb_tv_similar, tv_id)
+    if not rows:
+        await query.message.reply_text("ℹ️ TMDB par similar series list available nahi hai.")
+        return
+    lines = ["✨ *SIMILAR WEB SERIES*", "_TMDB catalogue · popularity sorted_", ""]
+    keyboard = []
+    for item in rows[:8]:
+        name = item.get("name") or item.get("original_name") or "Unknown"
+        year = (item.get("first_air_date") or "")[:4] or "N/A"
+        rating = float(item.get("vote_average") or 0)
+        lines.append(f"• *{name}* (`{year}`) · ⭐ `{rating:.1f}/10`")
+        keyboard.append([InlineKeyboardButton(f"📺 {name[:42]} ({year})", callback_data=f"ser_open_{item['id']}")])
+    await query.message.reply_text("\n".join(lines), parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(keyboard))
+
+
+async def series_watch_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer("🇮🇳 India streaming providers check kar raha hoon...")
+    try:
+        tv_id = int(query.data.rsplit("_", 1)[1])
+    except ValueError:
+        return
+    data = await asyncio.to_thread(get_tmdb_tv_watch_providers, tv_id)
+    if not data:
+        await query.message.reply_text(
+            "ℹ️ TMDB par India ke streaming providers ki listing available nahi hai. "
+            "Iska matlab ye nahi ki series kisi platform par available nahi hai."
+        )
+        return
+    groups = [("Subscription", data.get("flatrate", [])), ("Rent", data.get("rent", [])), ("Buy", data.get("buy", []))]
+    lines = ["📡 *WHERE TO WATCH · INDIA*", "_Provider listings supplied by TMDB_", ""]
+    seen = set()
+    for label, providers in groups:
+        names = []
+        for provider in providers:
+            name = provider.get("provider_name")
+            if name and name not in seen:
+                names.append(name)
+                seen.add(name)
+        if names:
+            lines.append(f"*{label}:* " + ", ".join(names))
+    link = data.get("link")
+    if link:
+        keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("Open provider availability", url=link)]])
+    else:
+        keyboard = None
+    await query.message.reply_text("\n".join(lines), parse_mode="Markdown", reply_markup=keyboard)
+
+
+async def series_page_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    try:
+        _, _, tv_id, page = query.data.split("_")
+        tv_id, page = int(tv_id), int(page)
+    except Exception:
+        return
+    detail = await asyncio.to_thread(get_tmdb_tv_details, tv_id)
+    if not detail:
+        await query.message.reply_text("❌ Season list load nahi hui.")
+        return
+    seasons = [x for x in detail.get("seasons", []) if int(x.get("season_number", 0)) >= 0]
+    try:
+        await query.message.edit_reply_markup(reply_markup=_series_season_keyboard(tv_id, seasons, page, detail.get("name")))
+    except Exception:
+        pass
+
+
+def _normalise_series_episode_tag(value):
+    match = re.fullmatch(r"S0*(\d{1,2})E0*(\d{1,3})", str(value or "").strip(), re.I)
+    return f"S{int(match.group(1)):02d}E{int(match.group(2)):02d}" if match else ""
+
+
+async def _series_indexed_episode_tags(show_title: str, season_no: int):
+    """Return positive-only evidence of episode tags present in the Telegram index."""
+    try:
+        rows = await asyncio.wait_for(grp_search(f"{show_title} S{season_no:02d}", limit=150), timeout=25)
+    except Exception:
+        return set()
+    return {_normalise_series_episode_tag(r.get("episode")) for r in rows if _normalise_series_episode_tag(r.get("episode"))}
+
+
+async def series_season_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer("📚 Loading episodes...")
+    try:
+        _, _, tv_id, season_no = query.data.split("_")
+        tv_id, season_no = int(tv_id), int(season_no)
+    except Exception:
+        return
+    detail, season = await asyncio.gather(
+        asyncio.to_thread(get_tmdb_tv_details, tv_id),
+        asyncio.to_thread(get_tmdb_tv_season, tv_id, season_no),
+    )
+    if not detail or not season:
+        await query.message.reply_text("❌ Season details load nahi hue.")
+        return
+    show = detail.get("name") or "Series"
+    episodes = season.get("episodes", [])
+    season_name = season.get("name") or (f"Season {season_no}" if season_no else "Specials")
+    indexed_tags = await _series_indexed_episode_tags(show, season_no)
+    keyboard = []
+    page_size = 8
+    for ep in episodes[:page_size]:
+        ep_no = int(ep.get("episode_number") or 0)
+        name = ep.get("name") or f"Episode {ep_no}"
+        tag = f"S{season_no:02d}E{ep_no:02d}"
+        marker = "🟢" if tag in indexed_tags else "▶️"
+        keyboard.append([InlineKeyboardButton(f"{marker} E{ep_no:02d} · {name[:40]}", callback_data=f"ser_ep_{tv_id}_{season_no}_{ep_no}")])
+    if len(episodes) > page_size:
+        keyboard.append([InlineKeyboardButton("Show more episodes ➡️", callback_data=f"ser_epage_{tv_id}_{season_no}_1")])
+    keyboard.append([InlineKeyboardButton("⬅️ Back to seasons", callback_data=f"ser_open_{tv_id}")])
+    overview = (season.get("overview") or "").strip()
+    text = (
+        f"📺 *{show}*\n"
+        f"📚 *{season_name}* · `{len(episodes)} episodes`\n"
+        f"🟢 *Indexed episodes found:* `{len(indexed_tags)}`\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        + (f"_{overview[:300]}_\n\n" if overview else "")
+        + "Select an episode to check Telegram index availability.\n"
+        "_Episode metadata from TMDB; availability is checked live when selected._"
+    )
+    await query.message.reply_text(text, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(keyboard))
+
+
+async def series_episode_page_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    try:
+        _, _, tv_id, season_no, page = query.data.split("_")
+        tv_id, season_no, page = int(tv_id), int(season_no), int(page)
+    except Exception:
+        return
+    season = await asyncio.to_thread(get_tmdb_tv_season, tv_id, season_no)
+    if not season:
+        await query.message.reply_text("❌ Episodes load nahi hue.")
+        return
+    episodes = season.get("episodes", [])
+    detail = await asyncio.to_thread(get_tmdb_tv_details, tv_id)
+    show = (detail or {}).get("name") or "Series"
+    indexed_tags = await _series_indexed_episode_tags(show, season_no)
+    page_size = 8
+    subset = episodes[page * page_size:(page + 1) * page_size]
+    keyboard = []
+    for ep in subset:
+        ep_no = int(ep.get("episode_number") or 0)
+        name = ep.get("name") or f"Episode {ep_no}"
+        marker = "🟢" if f"S{season_no:02d}E{ep_no:02d}" in indexed_tags else "▶️"
+        keyboard.append([InlineKeyboardButton(f"{marker} E{ep_no:02d} · {name[:40]}", callback_data=f"ser_ep_{tv_id}_{season_no}_{ep_no}")])
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton("⬅️ Previous", callback_data=f"ser_epage_{tv_id}_{season_no}_{page-1}"))
+    if (page + 1) * page_size < len(episodes):
+        nav.append(InlineKeyboardButton("Next ➡️", callback_data=f"ser_epage_{tv_id}_{season_no}_{page+1}"))
+    if nav:
+        keyboard.append(nav)
+    keyboard.append([InlineKeyboardButton("⬅️ Back to seasons", callback_data=f"ser_open_{tv_id}")])
+    try:
+        await query.message.edit_reply_markup(reply_markup=InlineKeyboardMarkup(keyboard))
+    except Exception:
+        pass
+
+
+async def _search_indexed_series_episode(message, context, tv_id, season_no, episode_no, user_id):
+    detail = await asyncio.to_thread(get_tmdb_tv_details, tv_id)
+    if not detail:
+        await message.reply_text("❌ Series title resolve nahi hua.")
+        return
+    title = detail.get("name") or detail.get("original_name") or ""
+    search_term = f"{title} S{season_no:02d}"
+    try:
+        results = await asyncio.wait_for(grp_search(search_term, limit=100), timeout=30)
+    except asyncio.TimeoutError:
+        results = []
+    wanted = f"S{season_no:02d}E{episode_no:02d}"
+    results = [r for r in results if _normalise_series_episode_tag(r.get("episode")) == wanted]
+    if not results:
+        await message.reply_text(
+            f"📭 *{title} · {wanted}*\n\n"
+            "Sorry! Ye episode hamare Telegram database/index mein nahi mila.\n"
+            "TMDB par episode listed hai, lekin Telegram file availability confirm nahi hai.\n"
+            "External search links try kar sakte ho.",
+            parse_mode="Markdown",
+            reply_markup=_grp_fallback_markup(context, f"{title} {wanted}"),
+        )
+        return
+    await _grp_auto_send_or_confirm(
+        context, message.chat.id, results,
+        f"{title} {wanted}", f"{title} {wanted}", user_id
+    )
+
+
+async def series_episode_search_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if is_banned(update.effective_user.id):
+        await update.message.reply_text("🚫 You are banned.")
+        return
+    register_user(update.effective_user)
+    raw = " ".join(context.args).strip() if context.args else ""
+    match = re.search(r"\bS(\d{1,2})E(\d{1,3})\b", raw, re.I)
+    if not raw or not match:
+        await update.message.reply_text("Usage: `/episode Mirzapur S02E05`", parse_mode="Markdown")
+        return
+    season_no, episode_no = int(match.group(1)), int(match.group(2))
+    title = re.sub(r"\bS\d{1,2}E\d{1,3}\b", "", raw, flags=re.I).strip()
+    rows = await asyncio.to_thread(get_tmdb_tv_search_candidates, title, None, 6)
+    if not rows:
+        await update.message.reply_text(f"❌ '{title}' series TMDB par nahi mili.")
+        return
+    if len(rows) == 1:
+        await _search_indexed_series_episode(update.message, context, rows[0]["id"], season_no, episode_no, update.effective_user.id)
+        return
+    keyboard = [[InlineKeyboardButton(
+        f"📺 {item['_display_title']} ({item['_year']})"[:60],
+        callback_data=f"ser_epopen_{item['id']}_{season_no}_{episode_no}"
+    )] for item in rows]
+    await update.message.reply_text("Sahi series choose karo:", reply_markup=InlineKeyboardMarkup(keyboard))
+
+
+async def series_episode_open_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer("🔎 Episode index check ho raha hai...")
+    try:
+        _, _, tv_id, season_no, episode_no = query.data.split("_")
+        tv_id, season_no, episode_no = int(tv_id), int(season_no), int(episode_no)
+    except Exception:
+        return
+    await _search_indexed_series_episode(query.message, context, tv_id, season_no, episode_no, query.from_user.id)
+
+
+async def series_episode_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer("🔎 Checking indexed episode files...")
+    try:
+        _, _, tv_id, season_no, episode_no = query.data.split("_")
+        tv_id, season_no, episode_no = int(tv_id), int(season_no), int(episode_no)
+    except Exception:
+        return
+    await _search_indexed_series_episode(query.message, context, tv_id, season_no, episode_no, query.from_user.id)
+
+
 def get_tmdb_similar(title):
     if not TMDB_API: return []
     try:
@@ -830,31 +1449,72 @@ async def ai_fix_movie_name(raw_name: str) -> str:
         if len(fixed) < 60: return fixed
     return raw_name
 
-async def ai_recommend(query: str) -> Optional[str]:
-    return await ai_ask(
-        f"You are a movie expert. {query}\nGive exactly 5 recommendations.\n"
-        "Format: 🎬 Title (Year) — One line reason\nBe concise. Reply in same language as query."
-    )
+async def ai_recommend(query: str, exclude_titles: list = None) -> Optional[str]:
+    """Generate ideas with AI, then verify every title/year against TMDB."""
+    if not GROQ_API:
+        return None
+    raw = await ai_ask(
+        "Suggest exactly 5 real, released movies matching this request: " + query + "\n"
+        "Return ONLY valid JSON array. Each item: {\"title\":\"official title\",\"year\":\"YYYY\",\"reason\":\"short reason\"}. "
+        "Do not invent titles or release years. Prefer varied, well-known matches."
+    , max_tokens=500)
+    if not raw:
+        return None
+    try:
+        cleaned = re.sub(r'^```(?:json)?\s*|\s*```$', '', raw.strip(), flags=re.I)
+        items = json.loads(cleaned)
+        if isinstance(items, dict):
+            items = items.get("recommendations", [])
+        if not isinstance(items, list):
+            return None
+    except Exception:
+        return None
+    verified, seen = [], set()
+    excluded = {re.sub(r"[^a-z0-9]", "", str(x).lower()) for x in (exclude_titles or [])}
+    for item in items[:8]:
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("title", "")).strip()
+        year = str(item.get("year", "")).strip()
+        if not title:
+            continue
+        candidates = await asyncio.to_thread(get_tmdb_search_candidates, title, year if re.fullmatch(r"(?:19|20)\d{2}", year) else None, "movie", 5)
+        if not candidates:
+            continue
+        # Require a close title match; reject AI-invented/loosely related names.
+        best = max(candidates, key=lambda c: difflib.SequenceMatcher(None, re.sub(r"[^a-z0-9]", "", title.lower()), re.sub(r"[^a-z0-9]", "", c.get("_display_title", "").lower())).ratio())
+        similarity = difflib.SequenceMatcher(None, re.sub(r"[^a-z0-9]", "", title.lower()), re.sub(r"[^a-z0-9]", "", best.get("_display_title", "").lower())).ratio()
+        if similarity < 0.72:
+            continue
+        actual_title, actual_year = best["_display_title"], best.get("_year", "N/A")
+        if re.sub(r"[^a-z0-9]", "", actual_title.lower()) in excluded:
+            continue
+        key = (actual_title.lower(), actual_year)
+        if key in seen:
+            continue
+        seen.add(key)
+        reason = str(item.get("reason", "Matches your request" )).strip()[:180]
+        verified.append(f"🎬 *{actual_title}* ({actual_year}) — {reason}  ✓")
+        if len(verified) == 5:
+            break
+    if not verified:
+        return "TMDB par matching titles verify nahi ho paaye. Search ko thoda specific karo ya TMDB_API check karo."
+    return "\n".join(verified) + "\n\n_✓ Titles and years verified with TMDB._"
 
 async def ai_personalized_recommend(history_titles: list, loved_titles: list, watchlist_titles: list) -> Optional[str]:
-    seen  = ", ".join(history_titles[:10]) if history_titles else "none yet"
-    loved = ", ".join(loved_titles[:5])     if loved_titles   else "none yet"
+    seen = ", ".join(history_titles[:10]) if history_titles else "none yet"
+    loved = ", ".join(loved_titles[:5]) if loved_titles else "none yet"
     saved = ", ".join(watchlist_titles[:5]) if watchlist_titles else "none yet"
     exclude = list(dict.fromkeys(history_titles + watchlist_titles))
-    exclude_str = ", ".join(exclude[:15]) if exclude else "none"
-    return await ai_ask(
-        "You are a movie recommendation expert building a personalized list "
-        "for one specific user based on their real activity on a movie app.\n\n"
-        f"Recently searched (taste signal, most recent first): {seen}\n"
-        f"Rated 4-5 stars by this user (loved): {loved}\n"
-        f"Currently on their watchlist: {saved}\n\n"
-        f"Give exactly 5 NEW recommendations this user hasn't already searched "
-        f"or saved (do not repeat any of: {exclude_str}). Base the picks on the "
-        "pattern in their taste, not generic popularity.\n"
-        "Format: 🎬 Title (Year) — one line tying it to their taste\n"
-        "Be concise. Reply in Hinglish (mix Hindi-English).",
-        max_tokens=400,
+    exclude_str = ", ".join(exclude[:20]) if exclude else "none"
+    prompt = (
+        "Recommend movies based on this user's real activity.\n"
+        f"Recent searches: {seen}. Loved (4-5 star) movies: {loved}. Watchlist: {saved}.\n"
+        f"Do not recommend these already-seen/saved titles: {exclude_str}. "
+        "Choose similar genres, themes, pacing and language; avoid generic popular picks. "
+        "Return 5 distinct movie titles with years and short reasons."
     )
+    return await ai_recommend(prompt, exclude_titles=exclude)
 
 async def ai_plot_search(plot_desc: str) -> Optional[str]:
     return await ai_ask(
@@ -881,10 +1541,9 @@ async def ai_fun_facts(title: str, year: str, director: str, actors: str) -> Opt
     )
 
 async def ai_mood_recommend(mood: str) -> Optional[str]:
-    return await ai_ask(
-        f"User ka mood hai: '{mood}'\n"
-        "Is mood ke hisaab se 5 perfect movies recommend karo.\n"
-        "Format: 🎬 Title (Year) — Why perfect for this mood\nBe empathetic and fun. Reply in Hinglish."
+    return await ai_recommend(
+        f"Mood/occasion: {mood}. Recommend 5 real movies that fit this mood, "
+        "with varied choices and a short explanation for why each fits."
     )
 
 async def ai_compare_movies(movie1: str, movie2: str) -> Optional[str]:
@@ -1320,11 +1979,12 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
          InlineKeyboardButton("🏆 Leaderboard", callback_data="cmd_leaderboard")],
         [InlineKeyboardButton("📜 History",     callback_data="cmd_history"),
          InlineKeyboardButton("👥 Refer",       callback_data="cmd_refer")],
+        [InlineKeyboardButton("ℹ️ Help & Commands", callback_data="cmd_help")],
     ] + admin_btn
     role = "👑 " if is_owner(user.id) else ("🛡️ " if user_is_admin else "")
     await update.message.reply_text(
         f"╔═══════════════════════╗\n"
-        f"║   🎬  *C I N E B O T*  v10  ║\n"
+        f"║   🎬  *C I N E B O T*  v11  ║\n"
         f"╚═══════════════════════╝\n\n"
         f"✨ *Welcome, {role}{user.first_name}!*\n\n"
         f"┌─────────────────────┐\n"
@@ -1365,6 +2025,7 @@ async def start_btn_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif cmd == "history":     await history_cmd(fake_update, context)
     elif cmd == "quiz":        await quiz_cmd(fake_update, context)
     elif cmd == "open_admin":  await admin_panel(fake_update, context)
+    elif cmd == "help":        await help_cmd(fake_update, context)
     elif cmd in ("suggest", "plotsearch", "mood", "compare"):
         pass
 
@@ -1751,6 +2412,8 @@ async def fullpackage_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
 #   NEW COMMANDS — /fullreview /moodmatch /castinfo /trivia
 # ═══════════════════════════════════════════════════════════════════
 async def fullreview_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await _allow_ai_request(update):
+        return
     title = " ".join(context.args).strip() if context.args else ""
     if not title:
         await update.message.reply_text("❌ *Usage:* `/fullreview Movie Name`", parse_mode="Markdown")
@@ -1780,6 +2443,8 @@ async def fullreview_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("❌ Review nahi likh paya.", parse_mode="Markdown")
 
 async def moodmatch_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await _allow_ai_request(update):
+        return
     title = " ".join(context.args).strip() if context.args else ""
     if not title:
         await update.message.reply_text("❌ *Usage:* `/moodmatch Movie Name`", parse_mode="Markdown")
@@ -1805,6 +2470,8 @@ async def moodmatch_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("❌ Mood match nahi hua.", parse_mode="Markdown")
 
 async def castinfo_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await _allow_ai_request(update):
+        return
     title = " ".join(context.args).strip() if context.args else ""
     if not title:
         await update.message.reply_text("❌ *Usage:* `/castinfo Movie Name`", parse_mode="Markdown")
@@ -1830,6 +2497,8 @@ async def castinfo_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("❌ Cast info nahi aaya.", parse_mode="Markdown")
 
 async def trivia_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await _allow_ai_request(update):
+        return
     title = " ".join(context.args).strip() if context.args else ""
     if not title:
         await update.message.reply_text("❌ *Usage:* `/trivia Movie Name`", parse_mode="Markdown")
@@ -2861,8 +3530,7 @@ async def insights_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # ═══════════════════════════════════════════════════════════════════
 #   📦 GROUP FILE INDEX SYSTEM
-#   Bot jis bhi group/channel ka admin hai, wahan uploaded
-#   movies auto-index hoti hain SQLite mein.
+#   Explicitly added source groups/channels ke naye video posts auto-index hote hain.
 #   User search kare → index check → mila toh direct forward
 #                                  → nahi mila toh 6 servers
 # ═══════════════════════════════════════════════════════════════════
@@ -2880,6 +3548,9 @@ for _gid in _RAW_GROUP_IDS.split(","):
 
 GRP_INDEX_DB = "group_index.db"
 _grp_db_lock = threading.Lock()
+# Serialize bulk backfills so Telegram/API and database load stay controlled.
+_index_backfill_lock = asyncio.Lock()
+_index_queue_state = {"waiting": 0, "running": 0, "completed": 0, "failed": 0}
 
 # In-memory store: pending group-search results waiting on user confirmation
 # key = user_id (int) -> {"results": [...], "search_name": str, "raw_name": str}
@@ -3050,16 +3721,30 @@ async def _ai_clean_title(raw_title: str) -> str:
     return raw_title
 
 
+# Only index real video uploads; avoid PDFs, ZIPs and unrelated documents.
+_VIDEO_EXTENSIONS = {".mkv", ".mp4", ".m4v", ".avi", ".mov", ".webm", ".ts", ".mpeg", ".mpg", ".3gp", ".flv"}
+
+def _is_indexable_video_message(message) -> bool:
+    if getattr(message, "video", None):
+        return True
+    document = getattr(message, "document", None)
+    if not document:
+        return False
+    mime_type = str(getattr(document, "mime_type", "") or "").lower()
+    file_name = str(getattr(document, "file_name", "") or "").lower()
+    return mime_type.startswith("video/") or os.path.splitext(file_name)[1] in _VIDEO_EXTENSIONS
+
+
 # ── Index a single message ──
 async def grp_index_message(message) -> bool:
     """
     Index a video/document message from a group.
     Returns True if indexed successfully.
     """
-    # Only index video/document with caption
-    file_obj  = message.video or message.document
-    if not file_obj:
+    # Only index video uploads (including video files sent as documents).
+    if not _is_indexable_video_message(message):
         return False
+    file_obj = message.video or message.document
 
     caption = message.caption or ""
     if not caption.strip():
@@ -3382,7 +4067,7 @@ def _grp_direct_link(chat_id: int, message_id: int) -> str:
 
 # ── Group message handler (auto-index incoming files) ──
 async def grp_file_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Handles new video/document in watched groups → auto index."""
+    """Auto-index new video/document posts from explicitly watched groups and channels."""
     msg = update.effective_message
     if not msg:
         return
@@ -3397,7 +4082,7 @@ async def grp_file_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ── /index_channel command — bulk index existing messages ──
-async def _index_channel_worker(status_msg, target_chat: int, limit: int, source_chat_id: int, bot):
+async def _index_channel_worker_impl(status_msg, target_chat: int, limit: int, source_chat_id: int, bot):
     """
     Index from the START of the chat history.
 
@@ -3464,7 +4149,7 @@ async def _index_channel_worker(status_msg, target_chat: int, limit: int, source
                 timeout=10,
             )
 
-            if fwd.video or fwd.document:
+            if _is_indexable_video_message(fwd):
                 caption = fwd.caption or ""
                 if not caption and fwd.document:
                     caption = getattr(fwd.document, "file_name", "") or ""
@@ -3578,6 +4263,29 @@ async def _index_channel_worker(status_msg, target_chat: int, limit: int, source
         pass
 
 
+async def _index_channel_worker(status_msg, target_chat: int, limit: int, source_chat_id: int, bot):
+    """Queued wrapper: only one history backfill runs at a time."""
+    _index_queue_state["waiting"] += 1
+    try:
+        async with _index_backfill_lock:
+            _index_queue_state["waiting"] = max(0, _index_queue_state["waiting"] - 1)
+            _index_queue_state["running"] += 1
+            try:
+                await _index_channel_worker_impl(status_msg, target_chat, limit, source_chat_id, bot)
+                _index_queue_state["completed"] += 1
+            except Exception:
+                _index_queue_state["failed"] += 1
+                raise
+            finally:
+                _index_queue_state["running"] = max(0, _index_queue_state["running"] - 1)
+    except Exception as exc:
+        print(f"⚠️ queued index job failed for {target_chat}: {exc}")
+        try:
+            await status_msg.edit_text(f"❌ Index job failed for `{target_chat}`: {exc}", parse_mode="Markdown")
+        except Exception:
+            pass
+
+
 async def index_channel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """
     /index_channel <chat_id> [limit]
@@ -3627,6 +4335,57 @@ async def index_channel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     asyncio.create_task(
         _index_channel_worker(status_msg, target_chat, limit, update.effective_chat.id, context.bot)
+    )
+
+
+async def indexall_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Queue a bounded backfill attempt for every active registered source."""
+    if not is_admin(update.effective_user.id):
+        await update.message.reply_text("🔒 Admin only.")
+        return
+    try:
+        limit = max(1, min(int(context.args[0]), 5000)) if context.args else 500
+    except (TypeError, ValueError):
+        await update.message.reply_text("Usage: `/indexall [message_id_limit]` (1–5000)", parse_mode="Markdown")
+        return
+    state = _load_group_state()
+    removed_env = {str(x) for x in state.get("removed_env", [])}
+    stopped = {str(x) for x in state.get("stopped", [])}
+    source_ids = list(dict.fromkeys(
+        [str(x) for x in WATCHED_GROUP_IDS if str(x) not in removed_env]
+        + [str(x) for x in state.get("groups", {}).keys()]
+    ))
+    active_ids = [int(x) for x in source_ids if x not in stopped]
+    paused = len(source_ids) - len(active_ids)
+    if not active_ids:
+        await update.message.reply_text("No active sources. Check `/allgroups` and resume sources first.", parse_mode="Markdown")
+        return
+    await update.message.reply_text(
+        f"📚 *Bulk backfill queue created*\n\n"
+        f"Active sources: `{len(active_ids)}`\nPaused sources skipped: `{paused}`\n"
+        f"Message-ID scan limit per source: `{limit}`\n\n"
+        "Jobs will run one at a time. This is a best-effort Bot API scan, not a guaranteed full-history export. "
+        "Telegram Bot API does not provide arbitrary chat-history listing; protected/expired/unavailable messages may be skipped. "
+        "Queue state is in memory and resets on process restart. New uploads continue to auto-index separately.",
+        parse_mode="Markdown",
+    )
+    for chat_id in active_ids:
+        status_msg = await update.message.reply_text(
+            f"⏳ Queued backfill for `{chat_id}` (limit `{limit}`).", parse_mode="Markdown"
+        )
+        asyncio.create_task(_index_channel_worker(status_msg, chat_id, limit, update.effective_chat.id, context.bot))
+
+
+async def indexqueue_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        await update.message.reply_text("🔒 Admin only.")
+        return
+    q = _index_queue_state
+    await update.message.reply_text(
+        "⚙️ *INDEX QUEUE STATUS*\n"
+        f"⏳ Waiting: `{q['waiting']}`\n🔄 Running: `{q['running']}`\n"
+        f"✅ Completed: `{q['completed']}`\n❌ Failed: `{q['failed']}`\n\n"
+        "Note: counters reset when the Render process restarts.", parse_mode="Markdown"
     )
 
 
@@ -3742,7 +4501,7 @@ async def _grp_send_all_files(update_or_query_message, context, chat_id, grp_res
             fail_count += 1
 
     total_sent = sent_count + already_sent
-    kb = [[InlineKeyboardButton("🌐 6 Web Servers", callback_data=f"grp_fallback_{search_name[:30]}")]]
+    kb = _grp_fallback_markup(context, search_name)
     await update_or_query_message.reply_text(
         f"✅ *Done!*\n\n"
         f"📤 Sent: `{total_sent}` files\n"
@@ -3792,9 +4551,7 @@ async def _grp_auto_send_or_confirm(context, chat_id, grp_results, raw_name, sea
             else:
                 fail_count += 1
 
-        kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton("🌐 6 Web Servers", callback_data=f"grp_fallback_{search_name[:30]}")],
-        ])
+        kb = _grp_fallback_markup(context, search_name)
         await context.bot.send_message(
             chat_id=chat_id,
             text=(
@@ -3924,6 +4681,40 @@ async def _run_omdb_fallback(update, context, loader, raw_name, search_name, use
                 return
 
     if not data or data.get("Response") == "False":
+        # Explicit TV/series queries should search the TV catalogue too; do not
+        # silently reinterpret them as movies.
+        explicit_series = bool(re.search(r"\b(?:web\s*series|series|tv\s*show|season)\b|\bS\d{1,2}E\d{1,3}\b", raw_name, re.I))
+        if explicit_series:
+            tv_query = re.sub(r"\b(?:web\s*series|series|tv\s*show|season)\b", "", title_only, flags=re.I)
+            tv_query = re.sub(r"\bS\d{1,2}E\d{1,3}\b", "", tv_query, flags=re.I).strip()
+            tv_rows = await asyncio.to_thread(get_tmdb_tv_search_candidates, tv_query, year_hint, 6)
+            if tv_rows:
+                try: await loader.delete()
+                except Exception: pass
+                if len(tv_rows) == 1:
+                    await _send_series_card(update.message, context, tv_rows[0]["id"], user)
+                else:
+                    kb = [[InlineKeyboardButton(f"📺 {x['_display_title']} ({x['_year']})"[:60], callback_data=f"ser_open_{x['id']}")] for x in tv_rows]
+                    await update.message.reply_text("📺 *Sahi web series select karo:*", parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(kb))
+                return
+
+    # OMDb can miss regional/newer titles. Try TMDB before reporting not found.
+    if not data or data.get("Response") == "False":
+        tmdb_title, tmdb_year = _extract_year(raw_name)
+        tmdb_results = await asyncio.to_thread(get_tmdb_search_candidates, tmdb_title, tmdb_year, "movie", 6)
+        if tmdb_results:
+            try: await loader.delete()
+            except Exception: pass
+            keyboard = []
+            for item in tmdb_results:
+                label = f"🎬 {item['_display_title']} ({item['_year']})"
+                keyboard.append([InlineKeyboardButton(label[:60], callback_data=f"tmdbpick_{item['id']}")])
+            await update.message.reply_text(
+                f"🔎 *'{raw_name}'* ke liye TMDB par ye real matches mile. Sahi title choose karo:",
+                parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(keyboard))
+            return
+
+    if not data or data.get("Response") == "False":
         closest = await _grp_closest_miss(raw_name)
         hint = (f"\n🔍 _Group mein sabse close: '{closest['title']}' (`{int(closest['score']*100)}%` match)_\n"
                 if closest and closest["score"] > 0.1 else "")
@@ -4026,6 +4817,36 @@ async def _run_full_search(update, context, raw_name: str):
             if (year_hint and poster_data and poster_data.get("Response") == "True"
                     and not _year_close_enough(year_hint, poster_data.get("Year"))):
                 poster_data = None
+
+    if poster_data and poster_data.get("Response") == "True":
+        # Guard against OMDb silently resolving a different same-ish title.
+        requested_norm = re.sub(r"[^a-z0-9]", "", title_only.lower())
+        returned_norm = re.sub(r"[^a-z0-9]", "", str(poster_data.get("Title", "")).lower())
+        title_score = difflib.SequenceMatcher(None, requested_norm, returned_norm).ratio() if requested_norm and returned_norm else 0
+        returned_year = str(poster_data.get("Year", ""))[:4]
+        if title_score < 0.48 or (year_hint and returned_year and not _year_close_enough(year_hint, returned_year)):
+            poster_data = None
+
+    # If OMDb identifies a TV series, upgrade the result to the full TMDB
+    # series hub (seasons + episode navigation) rather than a movie-style card.
+    if poster_data and poster_data.get("Response") == "True" and str(poster_data.get("Type", "")).lower() == "series":
+        tv_title = poster_data.get("Title") or title_only
+        tv_year = str(poster_data.get("Year", ""))[:4] or year_hint
+        tv_rows = await asyncio.to_thread(get_tmdb_tv_search_candidates, tv_title, tv_year, 6)
+        if not tv_rows:
+            tv_rows = await asyncio.to_thread(get_tmdb_tv_search_candidates, tv_title, None, 6)
+        if tv_rows:
+            try: await loader.delete()
+            except Exception: pass
+            if len(tv_rows) == 1:
+                await _send_series_card(update.message, context, tv_rows[0]["id"], user)
+            else:
+                kb = [[InlineKeyboardButton(
+                    f"📺 {x['_display_title']} ({x['_year']})"[:60],
+                    callback_data=f"ser_open_{x['id']}"
+                )] for x in tv_rows]
+                await update.message.reply_text("📺 *Series match choose karo:*", parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(kb))
+            return
 
     if poster_data and poster_data.get("Response") == "True":
         try: await loader.delete()
@@ -4180,6 +5001,21 @@ async def _direct_progress_update(message, label, pct):
         pass
 
 
+# Short callback tokens keep Telegram callback_data below its 64-byte limit.
+def _grp_fallback_markup(context, title: str) -> InlineKeyboardMarkup:
+    registry = context.bot_data.setdefault("grp_fallback_queries", {})
+    now = time.time()
+    # Keep the transient callback registry bounded and remove stale buttons.
+    for token, item in list(registry.items()):
+        if now - float(item.get("created_at", 0)) > 6 * 3600:
+            registry.pop(token, None)
+    token = uuid.uuid4().hex[:12]
+    registry[token] = {"title": str(title)[:160], "created_at": now}
+    return InlineKeyboardMarkup([[InlineKeyboardButton(
+        "🌐 Try 6 Server Links", callback_data=f"gfb_{token}"
+    )]])
+
+
 # ── Callback: user tapped "🎬 Direct Video ⚡" on the poster card ──
 async def grp_direct_video_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query   = update.callback_query
@@ -4262,12 +5098,10 @@ async def grp_direct_video_cb(update: Update, context: ContextTypes.DEFAULT_TYPE
         closest = await _grp_closest_miss(title)
         hint = (f"\n🔍 _Sabse close jo mila: '{closest['title']}' (`{int(closest['score']*100)}%` match)_\n"
                 if closest and closest["score"] > 0.1 else "")
-        kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton("🌐 6 Web Servers", callback_data=f"grp_fallback_{title[:30]}")],
-        ])
+        kb = _grp_fallback_markup(context, search_name)
         await context.bot.send_message(
             chat_id=chat_id,
-            text=f"❌ *'{title}'* group mein nahi mili.\n{hint}\n_Web servers try karo 👇_",
+            text=f"❌ *Sorry! '{title}' hamare Telegram database/index mein nahi mila.*\n{hint}\n🌐 _External server links try karo 👇_",
             parse_mode="Markdown",
             reply_markup=kb,
         )
@@ -4275,27 +5109,47 @@ async def grp_direct_video_cb(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 # ── Callback: user ne "6 Web Servers" choose kiya when group had result ──
 async def grp_fallback_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Show configured server search links only after the Telegram index misses."""
     query = update.callback_query
-    await query.answer("🌐 Web servers load ho rahe hain...")
-    raw_name = query.data.replace("grp_fallback_", "")
-    loader   = await query.message.reply_text(
-        "🌐 Web servers dhundh raha hoon...\n" + progress_bar(2, 6),
-        parse_mode="Markdown"
-    )
-    data = await asyncio.to_thread(get_omdb, raw_name)
-    if not data or data.get("Response") == "False":
-        data = await asyncio.to_thread(get_omdb_search, raw_name)
-        if data and isinstance(data, list) and data:
-            data = await asyncio.to_thread(get_omdb, data[0].get("imdbID",""), True)
-    try: await loader.delete()
-    except: pass
-    if data and isinstance(data, dict) and data.get("Response") == "True":
-        await _send_movie_card(update, context, data, reply_to=query.message, is_search=False)
-    else:
+    await query.answer("🌐 Server search links load ho rahe hain...")
+    token = query.data.replace("gfb_", "", 1)
+    item = context.bot_data.get("grp_fallback_queries", {}).pop(token, None)
+    if not item:
         await query.message.reply_text(
-            f"❌ *'{raw_name}'* OMDB pe nahi mila.\n\n_Naam aur clearly likhke try karo._",
-            parse_mode="Markdown"
+            "⌛ Ye search button expire ho gaya. Movie/series ko dobara search karo."
         )
+        return
+
+    title = item.get("title", "").strip()
+    if not title:
+        await query.message.reply_text("❌ Search title missing. Dobara try karo.")
+        return
+
+    servers = load_servers()
+    buttons = []
+    for i in range(1, 7):
+        key = f"s{i}"
+        info = servers.get(key) or DEFAULT_SERVERS.get(key)
+        if not info or not info.get("url"):
+            continue
+        name = str(info.get("name") or f"Server {i}")[:28]
+        url = build_search_url(info["url"], title)
+        buttons.append([InlineKeyboardButton(f"🌐 {name}", url=url)])
+
+    if not buttons:
+        await query.message.reply_text(
+            "⚠️ Telegram database mein video nahi mili aur server links configured nahi hain."
+        )
+        return
+
+    await query.message.reply_text(
+        f"❌ Sorry! '{title}' hamare Telegram database/index mein nahi mila.\n\n"
+        "🌐 External search links: neeche kisi server ko open karke title search kar sakte ho.\n"
+        "Ye external links hain; availability aur safety ki guarantee nahi hai.",
+        reply_markup=InlineKeyboardMarkup(buttons),
+        disable_web_page_preview=True,
+    )
+
 
 async def movieinfo_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if is_maintenance() and not is_admin(update.effective_user.id):
@@ -4309,6 +5163,24 @@ async def movieinfo_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("❌ *Usage:* `/movieinfo Movie Name`", parse_mode="Markdown")
         return
     await send_movie_card(update, context, title)
+
+async def tmdb_pick_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer("🎬 Verified movie details load ho rahe hain...")
+    try:
+        tmdb_id = int(query.data.replace("tmdbpick_", "", 1))
+    except ValueError:
+        await query.message.reply_text("Invalid selection. Movie dobara search karo.")
+        return
+    loader = await query.message.reply_text("🎬 Movie details fetch ho rahe hain...")
+    data = await asyncio.to_thread(get_tmdb_card_data, tmdb_id, "movie")
+    try: await loader.delete()
+    except Exception: pass
+    if data and data.get("Response") == "True":
+        await _send_movie_card(update, context, data, reply_to=query.message, is_search=True)
+    else:
+        await query.message.reply_text("❌ TMDB details load nahi hue. Dobara try karo.")
+
 
 async def pick_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query   = update.callback_query
@@ -4532,6 +5404,8 @@ async def director_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
 #   MOOD / COMPARE / SUGGEST / PLOTSEARCH
 # ═══════════════════════════════════════════════════════════════════
 async def mood_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await _allow_ai_request(update):
+        return ConversationHandler.END
     if update.callback_query:
         await update.callback_query.answer()
         msg = update.callback_query.message
@@ -4565,6 +5439,8 @@ async def mood_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
     return ConversationHandler.END
 
 async def compare_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await _allow_ai_request(update):
+        return ConversationHandler.END
     if update.callback_query:
         await update.callback_query.answer()
         msg = update.callback_query.message
@@ -4605,6 +5481,8 @@ async def compare_recv2(update: Update, context: ContextTypes.DEFAULT_TYPE):
     return ConversationHandler.END
 
 async def suggest_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await _allow_ai_request(update):
+        return ConversationHandler.END
     if update.callback_query:
         await update.callback_query.answer()
         msg = update.callback_query.message
@@ -4633,11 +5511,15 @@ async def suggest_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parse_mode="Markdown")
     else:
         await update.message.reply_text(
-            "🥇 RRR (2022)\n🥈 KGF 2 (2022)\n🥉 Pushpa (2021)\n\n_GROQ_API add karo better results ke liye!_ 🤖",
+            "⚠️ Abhi reliable recommendations verify nahi ho paaye.\n\n"
+            "TMDB_API aur GROQ_API settings check karke thodi der baad try karo. "
+            "Bot unverified movie names guess karke nahi dikhayega.",
             parse_mode="Markdown")
     return ConversationHandler.END
 
 async def foryou_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await _allow_ai_request(update):
+        return
     user = update.effective_user
     if is_banned(user.id):
         await update.message.reply_text("🚫 You are banned.")
@@ -4685,6 +5567,8 @@ async def foryou_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parse_mode="Markdown")
 
 async def plotsearch_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await _allow_ai_request(update):
+        return ConversationHandler.END
     if update.callback_query:
         await update.callback_query.answer()
         msg = update.callback_query.message
@@ -6384,6 +7268,95 @@ async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("❌ *Cancelled.*", parse_mode="Markdown")
     return ConversationHandler.END
 
+async def indexdashboard_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Live summary of the Telegram video index and backfill queue."""
+    if not is_admin(update.effective_user.id):
+        await update.message.reply_text("🔒 Admin only."); return
+    rows = await asyncio.to_thread(_db_grp_fetch,
+        "SELECT COUNT(*) AS total, COUNT(DISTINCT chat_id) AS sources, MAX(indexed_at) AS latest FROM group_files", ())
+    r = rows[0] if rows else {"total": 0, "sources": 0, "latest": None}
+    latest = datetime.fromtimestamp(r["latest"], tz=IST).strftime("%d %b %Y, %I:%M %p") if r.get("latest") else "No files yet"
+    q = _index_queue_state
+    await update.message.reply_text(
+        "📊 *CINEBOT LIVE INDEX DASHBOARD*\n\n"
+        f"🎞 Indexed videos/files: `{r.get('total', 0)}`\n"
+        f"📡 Sources represented in index: `{r.get('sources', 0)}`\n"
+        f"🕒 Last indexed: `{latest}`\n\n"
+        "⚙️ *Backfill queue*\n"
+        f"⏳ Waiting: `{q['waiting']}`  •  🔄 Running: `{q['running']}`\n"
+        f"✅ Completed: `{q['completed']}`  •  ❌ Failed: `{q['failed']}`\n\n"
+        "_Refresh by running /indexdashboard again._", parse_mode="Markdown")
+
+
+async def duplicates_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Report exact title/episode duplicates across sources; never deletes."""
+    if not is_admin(update.effective_user.id):
+        await update.message.reply_text("🔒 Admin only."); return
+    rows = await asyncio.to_thread(_db_grp_fetch,
+        "SELECT LOWER(TRIM(clean_title)) AS title, COALESCE(UPPER(episode), '') AS ep, COALESCE(UPPER(quality), 'N/A') AS quality, COALESCE(LOWER(language), 'n/a') AS language, COUNT(*) AS copies, GROUP_CONCAT(chat_id || ':' || message_id, ', ') AS locations FROM group_files GROUP BY LOWER(TRIM(clean_title)), COALESCE(UPPER(episode), ''), COALESCE(UPPER(quality), 'N/A'), COALESCE(LOWER(language), 'n/a') HAVING COUNT(*) > 1 ORDER BY copies DESC LIMIT 25", ())
+    if not rows:
+        await update.message.reply_text("🧹 *Duplicate Detector*\n\nNo exact title/episode duplicates found.", parse_mode="Markdown"); return
+    lines = ["🧬 *DUPLICATE DETECTOR*", "_Read-only report — nothing is deleted._", ""]
+    for x in rows:
+        title = (x.get("title") or "Unknown").replace("`", "'")[:70]
+        ep = f" • {x['ep']}" if x.get("ep") else ""
+        variant = f" • {x.get('quality') or 'N/A'} / {x.get('language') or 'N/A'}"
+        lines.append(f"• *{title}*{ep}{variant} — `{x['copies']}` exact-variant copies")
+        lines.append(f"  `{(x.get('locations') or '')[:180]}`")
+    await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
+
+
+async def sourcehealth_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Check configured source access and report bot membership."""
+    if not is_admin(update.effective_user.id):
+        await update.message.reply_text("🔒 Admin only."); return
+    state = _load_group_state(); dynamic = state.get("groups", {}); stopped = {str(x) for x in state.get("stopped", [])}
+    removed_env = {str(x) for x in state.get("removed_env", [])}
+    ids = list(dict.fromkeys([str(x) for x in WATCHED_GROUP_IDS if str(x) not in removed_env] + [str(x) for x in dynamic]))
+    if not ids:
+        await update.message.reply_text("📡 No sources configured. Add one with /addsource."); return
+    msg = await update.message.reply_text("🩺 Checking source access…")
+    lines = ["🩺 *SOURCE HEALTH REPORT*", ""]
+    for sid in ids[:30]:
+        try:
+            chat = await context.bot.get_chat(int(sid))
+            member = await context.bot.get_chat_member(int(sid), context.bot.id)
+            status = getattr(member, "status", "unknown")
+            ok = status in ("administrator", "creator")
+            state_label = "⏸ PAUSED" if sid in stopped else ("🟢 HEALTHY" if ok else f"⚠️ {status}")
+            lines.append(f"{state_label} — {(getattr(chat, 'title', None) or getattr(chat, 'username', None) or sid)}")
+        except Exception as exc:
+            lines.append(f"🔴 UNREACHABLE — `{sid}` ({str(exc)[:90]})")
+    if len(ids) > 30: lines.append(f"\n…and {len(ids)-30} more sources (limit 30 per check).")
+    try: await msg.edit_text("\n".join(lines), parse_mode="Markdown")
+    except Exception: await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
+
+
+async def missingepisodes_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Find gaps between episode numbers already indexed for a series."""
+    if not is_admin(update.effective_user.id):
+        await update.message.reply_text("🔒 Admin only."); return
+    if not context.args:
+        await update.message.reply_text("Usage: `/missingepisodes Series Name`\nThis checks gaps in your current Telegram index only.", parse_mode="Markdown"); return
+    query = " ".join(context.args).strip().lower()
+    rows = await asyncio.to_thread(_db_grp_fetch,
+        "SELECT clean_title, episode FROM group_files WHERE LOWER(clean_title) LIKE ? AND episode IS NOT NULL AND episode != ''", (f"%{query}%",))
+    found = {}
+    for row in rows:
+        title = row.get("clean_title") or "Unknown"
+        m = re.search(r"S(\d{1,2})E(\d{1,3})", str(row.get("episode") or ""), re.I)
+        if m: found.setdefault(int(m.group(1)), set()).add(int(m.group(2)))
+    if not found:
+        await update.message.reply_text("No season/episode tags found for this title in the current index."); return
+    lines = ["🧩 *POSSIBLE MISSING EPISODES*", f"Series: *{rows[0].get('clean_title','')}*", ""]
+    for season, nums in sorted(found.items()):
+        if not nums: continue
+        gaps = [n for n in range(min(nums), max(nums)+1) if n not in nums]
+        lines.append(f"Season {season:02d}: " + (", ".join(f"E{x:02d}" for x in gaps[:40]) if gaps else "No internal gaps detected"))
+    lines.append("\n_Note: only gaps between indexed episode tags are shown. This cannot prove an episode is missing from the full series._")
+    await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
+
+
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Show the complete help menu in ONE Telegram message.
 
@@ -6404,6 +7377,9 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "━━━━━━━━━━━━━━━━━━\n"
         "🤖 *AI Features*\n"
         "🎬 /movieinfo    — TMDB rich movie info\n"
+        "📺 /series       — Web Series hub, seasons & episodes\n"
+        "▶️ /episode      — Exact S01E05 indexed episode search\n"
+        "🔥 /series suggest thriller — Genre-based series picks\n"
         "📝 /fullreview   — Detailed AI review\n"
         "🎭 /moodmatch    — Mood match analysis\n"
         "🌟 /castinfo     — Cast & director info\n"
@@ -6427,8 +7403,7 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "📆 /year         — Best movies of a year\n"
         "🎬 /directorfilms — Movies by a director\n"
         "🍿 /watchnow     — One perfect pick for you\n"
-        "🪙 /flip         — Bollywood vs Hollywood flip\n"
-        "🏆 /boxoffice    — All-time top rated\n"
+        "🏆 /boxoffice    — All-time top-rated movies (not revenue)\n"
         "📜 /myhistory    — Full history w/ timestamps\n"
         "🤖 /recommend    — Smart AI recommendations\n\n"
         "━━━━━━━━━━━━━━━━━━\n"
@@ -6449,6 +7424,12 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "👑 *Admin Only*\n"
         "👑 /admin        — Admin panel\n"
         "📊 /analytics    — Analytics dashboard\n"
+        "🗂 /indexdashboard — Live index + queue dashboard\n"
+        "📚 /indexall [limit] — queue backfill attempt for all active sources\n"
+        "⚙️ /indexqueue — show current in-process queue counters\n"
+        "🧬 /duplicates — Duplicate title/episode report (read-only)\n"
+        "🩺 /sourcehealth — Check source access/health\n"
+        "🧩 /missingepisodes <series> — Possible indexed episode gaps\n"
         "🤖 /insights     — AI-generated usage insights\n"
         "📡 /checkservers — Manual server health check\n"
         "📊 /serverstats  — Uptime stats\n"
@@ -6459,11 +7440,11 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "📋 /admins       — List admins\n\n"
         "━━━━━━━━━━━━━━━━━━\n"
         "👥 *Group Management*\n"
-        "`/addgroup <group_id>` — new group add + index\n"
-        "`/allgroups` — added groups ki list\n"
-        "`/removegroup <group_id>` — group remove\n"
-        "`/startgroup <group_id>` — group active\n"
-        "`/stopgroup <group_id>` — group temporarily stop\n"
+        "`/addsource <chat_id|@username>` — group/channel auto-index source add\n"
+        "`/sources` — all active/paused sources list\n"
+        "`/removesource <chat_id>` — source remove\n"
+        "`/resumesource <chat_id>` — auto-index resume\n"
+        "`/pausesource <chat_id>` — auto-index temporarily pause\n"
         "`/cleargroup <group_id>` — us group ka index clear\n"
         "`/deleteindex <group_id> <message_id>` — sirf ek video/index delete\n"
         "`/indexchannel <group_id> <limit>` — indexing\n"
@@ -6471,6 +7452,10 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "`/scanfile <group_id> <message_id>` — sirf single file scan\n"
         "`/grptitles` — group titles list\n"
         "`/grpstats` — group/index stats\n"
+        "`/indexdashboard` — live index dashboard + queue\n"
+        "`/duplicates` — duplicate upload report\n"
+        "`/sourcehealth` — source connection check\n"
+        "`/missingepisodes Series Name` — possible episode gaps\n"
         "`/index_channel <group_id> <limit>` — legacy index command\n"
         "`/clrindex` — legacy index clear command\n\n"
         "━━━━━━━━━━━━━━━━━━\n"
@@ -6530,10 +7515,12 @@ async def post_init(application):
     print("✅ Domain Healer v7 initialized")
 
     # Group Index info
-    if WATCHED_GROUP_IDS:
-        print(f"✅ Group Index watching: {WATCHED_GROUP_IDS}")
+    _group_state = _load_group_state()
+    _dynamic_sources = _group_state.get("groups", {})
+    if WATCHED_GROUP_IDS or _dynamic_sources:
+        print(f"✅ Auto-index sources: env={WATCHED_GROUP_IDS}, dynamic={len(_dynamic_sources)}")
     else:
-        print("⚠️  GROUP_IDS not set — watching ALL groups bot is member of")
+        print("ℹ️ No auto-index sources configured. Add sources with /addsource.")
 
     # Auto server checker (uses healer internally)
     asyncio.create_task(auto_server_checker(application.bot, ADMIN_ID))
@@ -6559,19 +7546,31 @@ async def addgroup_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     args = context.args or []
     if not args:
         await update.message.reply_text(
-            "❌ Usage: `/addgroup CHAT_ID [limit]`\n"
-            "Example: `/addgroup -1001234567890 500`",
+            "❌ Usage: `/addsource CHAT_ID_OR_USERNAME [old_message_limit]`\n"
+            "Example: `/addsource -1001234567890` or `/addsource @mychannel`",
             parse_mode="Markdown",
         )
         return
+    source_ref = args[0].strip()
     try:
-        chat_id = int(args[0])
+        chat_ref = int(source_ref)
     except ValueError:
-        await update.message.reply_text("❌ Invalid group ID.")
-        return
+        chat_ref = source_ref if source_ref.startswith("@") else f"@{source_ref}"
     try:
-        chat = await context.bot.get_chat(chat_id)
+        chat = await context.bot.get_chat(chat_ref)
+        chat_id = int(chat.id)
         title = getattr(chat, "title", "") or getattr(chat, "username", "") or ""
+        chat_type = getattr(chat, "type", "unknown")
+        # Admin status ensures the bot receives every new media post reliably;
+        # it is mandatory for channel_post updates and avoids group privacy-mode gaps.
+        bot_member = await context.bot.get_chat_member(chat_id, context.bot.id)
+        bot_status = getattr(bot_member, "status", "unknown")
+        if bot_status not in ("administrator", "creator"):
+            await update.message.reply_text(
+                "❌ Reliable auto-indexing ke liye bot ko is group/channel ka Admin banao. "
+                "Admin banane ke baad /addsource dobara chalao."
+            )
+            return
     except Exception as e:
         await update.message.reply_text(
             f"❌ Bot group access check failed:\n`{e}`\n\n"
@@ -6580,8 +7579,8 @@ async def addgroup_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    _group_add(chat_id, title)
-    msg = f"✅ Group added: `{chat_id}`\n📝 {title or 'Untitled'}\n"
+    _group_add(chat_id, title, chat_type)
+    msg = f"✅ Source added: `{chat_id}`\n📝 {title or 'Untitled'}\n📡 Type: `{chat_type}`\n"
     if len(args) >= 2:
         try:
             limit = max(1, min(int(args[1]), 5000))
@@ -6597,8 +7596,9 @@ async def addgroup_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
     else:
         await update.message.reply_text(
-            msg + "\n📡 Auto-indexing ON.\n"
-            "Existing files ke liye: `/index_channel {chat_id} 500`",
+            msg + "\n🟢 New video auto-indexing ON.\n"
+            "Ab is source mein naye video/document posts automatic index honge.\n"
+            f"Purane messages ke liye optional backfill: `/index_channel {chat_id} 500`",
             parse_mode="Markdown",
         )
 
@@ -6609,17 +7609,23 @@ async def allgroups_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     state = _load_group_state()
     dynamic = state.get("groups", {})
     stopped = {str(x) for x in state.get("stopped", [])}
-    lines = ["👥 *GROUP LIST*", "━━━━━━━━━━━━━━━━━━"]
-    if not dynamic and not WATCHED_GROUP_IDS:
-        lines.append("⚠️ Dynamic list empty — legacy mode: all groups are watched.")
+    lines = ["📡 *AUTO-INDEX SOURCES*", "━━━━━━━━━━━━━━━━━━"]
+    removed_env = {str(x) for x in state.get("removed_env", [])}
+    env_sources = [str(x) for x in WATCHED_GROUP_IDS if str(x) not in removed_env]
+    if not dynamic and not env_sources:
+        lines.append("⚠️ Koi active source add nahi hai. Auto-indexing disabled rahegi jab tak source add nahi karte.")
     else:
-        if WATCHED_GROUP_IDS:
-            lines.append("⚙️ Env GROUP_IDS: " + ", ".join(map(str, WATCHED_GROUP_IDS)))
-        if dynamic:
-            for gid, info in dynamic.items():
-                status = "⏸ STOPPED" if str(gid) in stopped else "🟢 ACTIVE"
-                title = info.get("title", "") if isinstance(info, dict) else ""
-                lines.append(f"{status} `{gid}` {title}".rstrip())
+        for gid in env_sources:
+            status = "⏸ STOPPED" if gid in stopped else "🟢 ACTIVE"
+            lines.append(f"{status} `{gid}` [GROUP_IDS env]")
+        for gid, info in dynamic.items():
+            status = "⏸ STOPPED" if str(gid) in stopped else "🟢 ACTIVE"
+            title = info.get("title", "") if isinstance(info, dict) else ""
+            kind = info.get("type", "source") if isinstance(info, dict) else "source"
+            lines.append(f"{status} `{gid}` [{kind}] {title}".rstrip())
+    source_count = len(set(env_sources) | set(map(str, dynamic.keys())))
+    lines.append(f"\n📊 *Total sources:* `{source_count}`")
+    lines.append("\nCommands: `/addsource`, `/sources`, `/pausesource`, `/resumesource`, `/removesource`")
     await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
 
 async def removegroup_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -6772,7 +7778,7 @@ async def scanfile_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         ok = False
         file_obj = fwd.video or fwd.document
-        if file_obj:
+        if file_obj and _is_indexable_video_message(fwd):
             caption = (fwd.caption or "").strip()
             if not caption:
                 caption = getattr(file_obj, "file_name", "") or ""
@@ -6843,6 +7849,17 @@ def _rate_check(user_id: int, limit: int = 8, window: int = 30) -> bool:
         times.append(now)
         _RATE_STORE[uid] = times
         return True
+
+
+async def _allow_ai_request(update: Update) -> bool:
+    """Apply the shared per-user limit before starting an expensive AI flow."""
+    user = update.effective_user
+    if user is None or _rate_check(user.id, limit=8, window=30):
+        return True
+    message = update.effective_message
+    if message is not None:
+        await message.reply_text("⏳ Bahut requests ho gayi hain. 30 seconds baad dobara try karo.")
+    return False
 
 
 # ─── /top10 — Most searched movies ─────────────────────────────
@@ -7052,30 +8069,6 @@ async def watchnow_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(text, parse_mode="Markdown")
 
 
-# ─── /flip — Bollywood vs Hollywood coin flip ──────────────────────
-async def flip_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if is_banned(update.effective_user.id):
-        return
-    flip = random.choice(["BOLLYWOOD", "HOLLYWOOD"])
-    emoji = "🎪" if flip == "BOLLYWOOD" else "🎬"
-    if GROQ_API:
-        result = await ai_ask(
-            "Ek random " + flip + " movie suggest karo.\n"
-            "Format: " + emoji + " *Movie Name* (Year)\n⭐ Rating: X/10\n📖 [1 line plot]\n"
-            "Hinglish mein.",
-            max_tokens=150
-        )
-        text = ("🎰 *MOVIE FLIP!*\n\nFlip result: *" + flip + "* " + emoji +
-                "\n" + ("━" * 18) + "\n\n" + (result or "_AI unavailable_"))
-    else:
-        bollywood = ["Dilwale Dulhania Le Jayenge", "3 Idiots", "Dangal", "PK", "Lagaan", "Sholay"]
-        hollywood = ["The Dark Knight", "Inception", "Interstellar", "Avengers", "Forrest Gump"]
-        pick = random.choice(bollywood if flip == "BOLLYWOOD" else hollywood)
-        text = ("🎰 *MOVIE FLIP!*\n\nFlip: *" + flip + "* " + emoji +
-                "\n" + ("━" * 18) + "\n🎬 *" + pick + "*\n\n_Type naam to search!_ 🔎")
-    await update.message.reply_text(text, parse_mode="Markdown")
-
-
 # ─── /boxoffice — Top rated movies worldwide (TMDB) ────────────────
 async def boxoffice_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if is_banned(update.effective_user.id):
@@ -7160,7 +8153,9 @@ application = (
     .pool_timeout(30)
     .get_updates_connect_timeout(30)
     .get_updates_read_timeout(30)
-    .concurrent_updates(True)
+    # ConversationHandler relies on sequential update processing. Enabling
+    # concurrent updates can interleave its multi-step states for one user.
+    .concurrent_updates(False)
     .post_init(post_init)
     .build()
 )
@@ -7200,6 +8195,12 @@ master_conv = ConversationHandler(
 # ── Commands ──
 application.add_handler(CommandHandler("start",        start))
 application.add_handler(CommandHandler("help",         help_cmd))
+application.add_handler(CommandHandler("indexdashboard", indexdashboard_cmd))
+application.add_handler(CommandHandler("indexall", indexall_cmd))
+application.add_handler(CommandHandler(["indexqueue", "queue"], indexqueue_cmd))
+application.add_handler(CommandHandler("duplicates", duplicates_cmd))
+application.add_handler(CommandHandler("sourcehealth", sourcehealth_cmd))
+application.add_handler(CommandHandler("missingepisodes", missingepisodes_cmd))
 application.add_handler(CommandHandler("trending",     trending_cmd))
 application.add_handler(CommandHandler("random",       random_cmd))
 application.add_handler(CommandHandler("daily",        daily_cmd))
@@ -7217,6 +8218,8 @@ application.add_handler(CommandHandler("clean",        clean_cmd))
 application.add_handler(CommandHandler("leaderboard",  leaderboard_cmd))
 application.add_handler(CommandHandler("history",      history_cmd))
 application.add_handler(CommandHandler("movieinfo",    movieinfo_cmd))
+application.add_handler(CommandHandler(["series", "webseries", "tv"], series_cmd))
+application.add_handler(CommandHandler(["episode", "ep"], series_episode_search_cmd))
 application.add_handler(CommandHandler("addadmin",     addadmin_cmd))
 application.add_handler(CommandHandler("removeadmin",  removeadmin_cmd))
 application.add_handler(CommandHandler("admins",       listadmins_cmd))
@@ -7230,7 +8233,7 @@ application.add_handler(CommandHandler("analytics",    analytics_cmd))
 application.add_handler(CommandHandler("insights",     insights_cmd))
 application.add_handler(CommandHandler("sendalert",    sendalert_cmd))
 application.add_handler(CommandHandler("healerlog",     healerlog_cmd))
-application.add_handler(CommandHandler("index_channel", index_channel_cmd))
+application.add_handler(CommandHandler(["index_channel", "indexchannel"], index_channel_cmd))
 async def grptitles_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Admin diagnostic: /grptitles [chat_id] [search term] — lists the
     ACTUAL clean_title/episode/year stored for indexed files. Use this
@@ -7342,13 +8345,22 @@ application.add_handler(CallbackQueryHandler(director_cb,    pattern="^dir_"))
 application.add_handler(CallbackQueryHandler(quiz_answer_cb, pattern="^quiz_ans_"))
 application.add_handler(CallbackQueryHandler(setlang_cb,     pattern="^setlang_"))
 application.add_handler(CallbackQueryHandler(pick_cb,        pattern="^pick_"))
+application.add_handler(CallbackQueryHandler(tmdb_pick_cb,  pattern="^tmdbpick_"))
+application.add_handler(CallbackQueryHandler(series_open_cb, pattern="^ser_open_"))
+application.add_handler(CallbackQueryHandler(series_episode_open_cb, pattern="^ser_epopen_"))
+application.add_handler(CallbackQueryHandler(series_similar_cb, pattern="^ser_similar_"))
+application.add_handler(CallbackQueryHandler(series_watch_cb, pattern="^ser_watch_"))
+application.add_handler(CallbackQueryHandler(series_page_cb, pattern="^ser_page_"))
+application.add_handler(CallbackQueryHandler(series_season_cb, pattern="^ser_season_"))
+application.add_handler(CallbackQueryHandler(series_episode_page_cb, pattern="^ser_epage_"))
+application.add_handler(CallbackQueryHandler(series_episode_cb, pattern="^ser_ep_"))
 application.add_handler(CallbackQueryHandler(review_cb,      pattern="^rev_"))
 application.add_handler(CallbackQueryHandler(funfact_cb,     pattern="^fun_"))
 application.add_handler(CallbackQueryHandler(rate_cb,        pattern="^rate_"))
 application.add_handler(CallbackQueryHandler(dorat_cb,       pattern="^dorat_"))
 
 # ── Group fallback callback ──
-application.add_handler(CallbackQueryHandler(grp_fallback_cb, pattern="^grp_fallback_"))
+application.add_handler(CallbackQueryHandler(grp_fallback_cb, pattern="^gfb_"))
 
 # ── Group sample confirm/wrong callbacks ──
 application.add_handler(CallbackQueryHandler(grp_confirm_yes_cb, pattern="^grp_confirm_yes$"))
@@ -7359,7 +8371,8 @@ application.add_handler(CallbackQueryHandler(grp_direct_video_cb, pattern="^gv_"
 
 # ── Group file auto-indexer (video/document in watched groups) ──
 application.add_handler(MessageHandler(
-    (filters.VIDEO | filters.Document.ALL) & filters.ChatType.GROUPS,
+    (filters.VIDEO | filters.Document.ALL)
+    & (filters.ChatType.GROUPS | filters.ChatType.CHANNELS),
     grp_file_handler,
 ))
 
@@ -7421,15 +8434,14 @@ _start_render_port_binder()
 
 
 # --- Restored missing command registrations ---
-application.add_handler(CommandHandler("addgroup", addgroup_cmd))
-application.add_handler(CommandHandler("allgroups", allgroups_cmd))
-application.add_handler(CommandHandler("removegroup", removegroup_cmd))
-application.add_handler(CommandHandler("startgroup", startgroup_cmd))
-application.add_handler(CommandHandler("stopgroup", stopgroup_cmd))
+application.add_handler(CommandHandler(["addgroup", "addsource"], addgroup_cmd))
+application.add_handler(CommandHandler(["allgroups", "sources"], allgroups_cmd))
+application.add_handler(CommandHandler(["removegroup", "removesource"], removegroup_cmd))
+application.add_handler(CommandHandler(["startgroup", "resumesource"], startgroup_cmd))
+application.add_handler(CommandHandler(["stopgroup", "pausesource"], stopgroup_cmd))
 application.add_handler(CommandHandler("cleargroup", cleargroup_cmd))
 application.add_handler(CommandHandler("deleteindex", deleteindex_cmd))
 application.add_handler(CommandHandler("scanfile", scanfile_cmd))
-application.add_handler(CommandHandler("indexchannel", index_channel_cmd))
 
 application.add_handler(CommandHandler("top10",        top10_cmd))
 application.add_handler(CommandHandler("nowplaying",   nowplaying_cmd))
@@ -7438,12 +8450,11 @@ application.add_handler(CommandHandler("genre",        genre_cmd))
 application.add_handler(CommandHandler("year",         year_cmd))
 application.add_handler(CommandHandler(["directorfilms", "dir"], director_search_cmd))
 application.add_handler(CommandHandler("watchnow",     watchnow_cmd))
-application.add_handler(CommandHandler("flip",         flip_cmd))
 application.add_handler(CommandHandler("boxoffice",    boxoffice_cmd))
 application.add_handler(CommandHandler("myhistory",    myhistory_cmd))
 application.add_handler(CommandHandler("recommend",    recommend_cmd))
 application.add_handler(CallbackQueryHandler(genre_pick_cb, pattern="^genre_pick_"))
 application.run_polling(
-    allowed_updates=["message", "callback_query", "inline_query"],
-    drop_pending_updates=True,
+    allowed_updates=["message", "channel_post", "callback_query", "inline_query"],
+    drop_pending_updates=False,
 )

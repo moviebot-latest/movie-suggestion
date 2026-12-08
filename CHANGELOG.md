@@ -1,48 +1,44 @@
-# CineBot v11 — Upgrade & Bug Fix Report
+# CineBot — v12 source indexing maintenance release
 
-## 🐛 BUGS FIXED
+## Preserved from v11
 
-### Bug 1 — GROQ_MODEL Wrong Name (CRITICAL)
-- **Problem**: `GROQ_MODEL = "openai/gpt-oss-120b"` — This model does NOT exist on Groq!
-- **Fix**: Changed to `"llama-3.3-70b-versatile"` (Groq\'s best model)
-- **Impact**: ALL AI features were returning errors silently — reviews, recommendations, quiz, mood, compare etc.
+- Existing movie/series search, TMDB/OMDb/Groq features, Healer, user data, group index schema, quality ranking and existing command aliases.
+- Existing `GROUP_IDS` environment sources and dynamically registered sources.
+- Existing index database rows are not deleted or rebuilt by this update.
 
-### Bug 2 — AI Timeout Too Low (5 seconds)
-- **Problem**: Groq API was given only 5s to respond. AI queries need 15-20s
-- **Fix**: Increased to 20 seconds
-- **Impact**: AI responses were timing out randomly
+## v12 changes
 
-### Bug 3 — Group Management Functions Missing (CRITICAL)
-- **Problem**: `_group_add()`, `_group_remove()`, `_group_start()`, `_group_stop()`, `_load_group_state()` — all called but NEVER defined!
-- **Fix**: Implemented all 5 functions using the existing JSON store
-- **Impact**: `/addgroup`, `/removegroup`, `/startgroup`, `/stopgroup`, `/allgroups` commands were crashing with NameError!
+- Added `/indexall [limit]`: queues a bounded best-effort backfill attempt for every active source registered through `GROUP_IDS` or `/addsource`/`/addgroup`. Paused sources are skipped. Jobs run one at a time through the existing serialized worker.
+- Added `/indexqueue` (alias `/queue`) for current in-process queue counters.
+- Telegram polling now explicitly requests `channel_post` updates, required for channel auto-indexing.
+- Pending Telegram updates are no longer deliberately discarded on each restart (`drop_pending_updates=False`). Telegram only retains pending updates for a limited period, so this is not a durable event log.
+- `/removegroup` now also suppresses a source originally supplied by `GROUP_IDS`; `/startgroup` or `/addgroup` can restore it.
+- `/allgroups` and `/sourcehealth` report environment and dynamic sources consistently, excluding explicitly removed environment sources.
+- Updated `/help` with the new bulk-index and queue commands.
 
-### Bug 4 — _group_state JSON Key Missing
-- **Problem**: No FILES mapping for `_group_state.json`
-- **Fix**: Added to FILES dict
+## Important Telegram/API limitations
 
-## ✨ NEW COMMANDS ADDED (11 total)
+- Telegram Bot API does not expose an arbitrary full chat-history iterator. The existing `/index_channel` worker and new `/indexall` command attempt to inspect sequential message IDs by forwarding messages where Telegram permits it; they cannot guarantee a complete history import. Protected content, inaccessible messages, deleted messages, large ID gaps, and forwarding restrictions can prevent import.
+- `/indexall` is a best-effort backfill attempt, not a promise that every old message will be imported.
+- Queue counters and queued tasks are process-local. They reset if Render restarts while jobs are waiting/running. New live uploads continue to be handled separately after the bot resumes receiving updates.
+- For reliable persistence of indexed records and source configuration on Render, configure `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN`. Without Turso, local files may be ephemeral on hosted instances.
+- Add the bot as an administrator in each source group/channel. Channel posts require `channel_post` updates and the bot's access to the channel.
 
-| Command | Description |
-|---|---|
-| `/top10` | Top 10 most searched movies on the bot |
-| `/nowplaying` | Movies currently in theaters (TMDB) |
-| `/actor Shah Rukh Khan` | All movies by an actor |
-| `/genre Action` | AI recommendations by genre (with button menu) |
-| `/year 2023` | Best movies from a specific year |
-| `/directorfilms Nolan` | All movies by a director |
-| `/watchnow` | AI picks ONE perfect movie based on your history |
-| `/flip` | Bollywood vs Hollywood coin flip (fun!) |
-| `/boxoffice` | All-time top rated movies worldwide |
-| `/myhistory` | Your full search history with timestamps |
-| `/recommend` | Smart AI recommendations (personalized) |
+## Commands
 
-## 🛡️ NEW SAFETY FEATURE
-- **Rate Limiter**: 8 requests per 30 seconds per user — prevents spam/abuse
+- `/addgroup CHAT_ID_OR_USERNAME [old_message_limit]` (alias `/addsource`)
+- `/allgroups` (alias `/sources`)
+- `/stopgroup CHAT_ID` (alias `/pausesource`)
+- `/startgroup CHAT_ID` (alias `/resumesource`)
+- `/removegroup CHAT_ID` (alias `/removesource`)
+- `/index_channel CHAT_ID [limit]`
+- `/indexall [limit]`
+- `/indexqueue` (alias `/queue`)
+- `/grpstats`, `/indexdashboard`, `/duplicates`, `/sourcehealth`, `/missingepisodes SERIES_NAME`
 
-## 📊 STATS
-- Original: 7,033 lines
-- Upgraded: 7,424 lines (+391 lines)
-- Bugs Fixed: 4
-- New Commands: 11
-- Advanced Score: 9.4/10 🔥
+## Verification
+
+- Python syntax compilation passed.
+- ZIP integrity test passed.
+- Static assertions verified channel-post polling and the new command registrations.
+- Live Telegram, TMDB, Groq and Turso integration tests require the user's credentials and deployed environment; they are not claimed as passed.
