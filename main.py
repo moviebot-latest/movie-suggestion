@@ -8455,6 +8455,6 @@ application.add_handler(CommandHandler("myhistory",    myhistory_cmd))
 application.add_handler(CommandHandler("recommend",    recommend_cmd))
 application.add_handler(CallbackQueryHandler(genre_pick_cb, pattern="^genre_pick_"))
 application.run_polling(
-    allowed_updates=["message", "channel_post", "callback_query", "inline_query"],
+    allowed_updates=Update.ALL_TYPES,
     drop_pending_updates=False,
 )

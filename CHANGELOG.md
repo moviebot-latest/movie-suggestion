@@ -42,3 +42,14 @@
 - ZIP integrity test passed.
 - Static assertions verified channel-post polling and the new command registrations.
 - Live Telegram, TMDB, Groq and Turso integration tests require the user's credentials and deployed environment; they are not claimed as passed.
+
+
+## v12.1 polling update
+
+- Polling now uses `Update.ALL_TYPES` so all update types supported by the installed
+  python-telegram-bot version are requested.
+- `drop_pending_updates=False` is retained so pending updates are not deliberately
+  discarded at startup.
+- This does not resolve Telegram `409 Conflict` if another process/service is
+  polling with the same bot token. Keep exactly one running bot instance for the
+  token (one Render instance and no duplicate worker or external host).
