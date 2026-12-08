@@ -8372,7 +8372,7 @@ application.add_handler(CallbackQueryHandler(grp_direct_video_cb, pattern="^gv_"
 # ── Group file auto-indexer (video/document in watched groups) ──
 application.add_handler(MessageHandler(
     (filters.VIDEO | filters.Document.ALL)
-    & (filters.ChatType.GROUPS | filters.ChatType.CHANNELS),
+    & (filters.ChatType.GROUPS | filters.ChatType.CHANNEL),
     grp_file_handler,
 ))
 
