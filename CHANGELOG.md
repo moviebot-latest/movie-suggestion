@@ -18,8 +18,7 @@
 
 ## Important Telegram/API limitations
 
-- Telegram Bot API does not expose an arbitrary full chat-history iterator. The existing `/index_channel` worker and new `/indexall` command attempt to inspect sequential message IDs by forwarding messages where Telegram permits it; they cannot guarantee a complete history import. Protected content, inaccessible messages, deleted messages, large ID gaps, and forwarding restrictions can prevent import.
-- `/indexall` is a best-effort backfill attempt, not a promise that every old message will be imported.
+- Historical backfill was attempted in earlier versions using temporary forwards, but this conflicted with the no-forward requirement and Telegram Bot API limitations. v12.6 disables these historical scan paths entirely.
 - Queue counters and queued tasks are process-local. They reset if Render restarts while jobs are waiting/running. New live uploads continue to be handled separately after the bot resumes receiving updates.
 - For reliable persistence of indexed records and source configuration on Render, configure `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN`. Without Turso, local files may be ephemeral on hosted instances.
 - Add the bot as an administrator in each source group/channel. Channel posts require `channel_post` updates and the bot's access to the channel.
@@ -53,3 +52,53 @@
 - This does not resolve Telegram `409 Conflict` if another process/service is
   polling with the same bot token. Keep exactly one running bot instance for the
   token (one Render instance and no duplicate worker or external host).
+
+## v12.4 – Long-running serial indexing and episode search
+- Supports season/episode tags with up to five episode digits (for example S49E4888).
+- Removes the explicit SxxEyyyy tag before show-title matching, then filters to the exact episode.
+- Expands per-query index retrieval from 50 to 500 rows to reduce missing later/alternate video results.
+- Keeps matching quality/language variants distinct across different source groups.
+- Existing database rows and source registrations are preserved; old rows with previously mis-parsed filenames need re-indexing to gain the corrected episode metadata.
+
+## v12.5 — Advanced serial indexing and missing-episode requests
+- Expanded filename parsing for SxxExxxxx, `Season X Episode Y`, `Sxx Episode Y`, `Episode N`, and `Ep N` formats.
+- Normalizes parsed episode tags to a consistent `SxxEyyyy` representation; season `00` means season unknown for episode-only filenames (no season is guessed).
+- Keeps episode extraction regex-based and independent of AI title cleanup so AI title responses cannot overwrite episode numbers.
+- Episode search command accepts season/episode and episode-only forms.
+- Adds a persistent, deduplicated missing-episode request table and notifies `ADMIN_ID` when an indexed episode is not found. Admin notification requires `ADMIN_ID` to be configured in Render.
+- Existing `group_files` rows are preserved; new parser behavior applies to newly indexed messages. Existing incorrectly parsed rows require a deliberate reindex/migration.
+
+## v12.6 Advanced — safety, search and persistence fixes
+
+- Disabled `/index_channel`, `/indexall`, `/scanfile`, and the optional old-message scan argument on `/addgroup`. Telegram Bot API does not provide arbitrary chat-history retrieval; the previous implementation forwarded source messages temporarily. These paths now perform no forward/copy. New live uploads continue to auto-index.
+- Removed the forwarding implementation from the indexing worker and single-file scan command; no `forward_message` or `copy_message` calls remain in the source.
+- Exact episode searches now accept `SxxExxxxx`, `Season X Episode Y`, `Sx Episode Y`, `Episode N`, and `Ep N` query formats, and filter by the canonical episode value in SQLite before applying a result cap. Episode-only searches match the requested episode number across known/unknown seasons. This avoids newer uploads hiding older requested episodes.
+- Increased general title candidate retrieval cap to 5,000 while retaining exact episode filtering for targeted requests.
+- Regex-parsed episode identity takes precedence over AI classification; AI cannot turn a tagged serial episode into a movie.
+- Missing-episode admin notifications are sent only when a new request row is inserted, preventing repeat alerts for the same requester/series/season/episode.
+- Added an index on `group_files.episode` for episode lookup performance.
+- Startup prints a clear warning when Turso is not active because local Render disk may be ephemeral. Existing DB rows and schema data are preserved; migration only adds missing columns/indexes.
+
+## v12.6 verification scope
+
+- `python -m py_compile main.py` and `python -m compileall -q .` passed.
+- Parser regression checks passed for `S49E4888`, `S05E07`, `Season 5 Episode 7`, `Episode 143`, and `Ep 546`.
+- A legacy SQLite migration test confirmed an existing indexed row remains present and the episode index is created.
+- Static scan confirmed no `forward_message` or `copy_message` calls remain in the source.
+- ZIP integrity passed. Live Telegram, TMDB, Groq, Turso and Render integration tests still require the user's credentials and deployed environment; these are not claimed as passed.
+
+## v12.6.1 — AI extraction hardening
+- Groq requests now use a bounded concurrency semaphore, response-shape validation, token/temperature bounds, and a separate trusted system instruction when a caller supplies one.
+- Filename/caption text is JSON-encoded and explicitly treated as untrusted data, reducing prompt-injection risk in AI title extraction.
+- AI title extraction now rejects low-confidence or drastically changed titles and falls back to regex parsing; regex season/episode, quality, and language metadata remain authoritative.
+- AI typo correction now uses conservative low-temperature instructions and rejects drastic title substitutions. AI remains optional: missing key, timeout, rate limit, malformed output, or validation failure falls back to non-AI search/indexing.
+- Offline validation: Python syntax compilation and a mocked unrelated-title rejection test passed. Live Groq API behavior still requires the user's API key and deployed environment.
+
+
+## v12.6.2 Final — runtime bug fixes and source defaults
+- Added the missing shared sliding-window `_rate_check()` limiter used by AI-heavy commands; per-user requests are bounded and limiter memory is periodically pruned.
+- Fixed an undefined `user` reference in the OMDb-to-TMDB TV-series fallback path; the requesting Telegram user is now passed explicitly.
+- Configured the two requested source chat IDs as defaults when `GROUP_IDS` is not supplied: `-1004448937834` and `-1003922968690`. An explicit `GROUP_IDS` environment variable still overrides these defaults.
+- Corrected `/addsource`, `/grpstats`, and `/help` text so it no longer suggests unsupported historical backfill or single-file scanning.
+- Offline checks: Python syntax/compileall, unresolved-global static scan, sliding-window limiter behavior, five episode parser cases, and ZIP integrity passed.
+- Not verified: live Telegram permissions/updates, Groq/TMDB/OMDb credentials, Turso connectivity, and Render deployment. These require the user's deployment environment.
