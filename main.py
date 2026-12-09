@@ -4411,7 +4411,15 @@ async def grpstats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     for r in rows:
         last_ts = datetime.fromtimestamp(r["last"], tz=IST).strftime("%d %b, %I:%M %p") if r["last"] else "N/A"
         text += f"💬 Chat `{r['chat_id']}`\n   Files: `{r['cnt']}` | Last: _{last_ts}_\n\n"
-    text += f"_Watched Groups: {WATCHED_GROUP_IDS or 'All (GROUP_IDS not set)'}_"
+    # Report the complete live source registry (environment + dynamic sources),
+    # not only GROUP_IDS. This avoids hiding groups added with /addsource.
+    state = _load_group_state()
+    stopped = {str(x) for x in state.get("stopped", [])}
+    removed_env = {str(x) for x in state.get("removed_env", [])}
+    active_sources = {str(x) for x in WATCHED_GROUP_IDS if str(x) not in removed_env}
+    active_sources.update(str(x) for x in state.get("groups", {}).keys())
+    active_sources.difference_update(stopped)
+    text += f"_Active auto-index sources: {sorted(active_sources) or 'None'}_"
     await update.message.reply_text(text, parse_mode="Markdown")
 
 
@@ -7649,6 +7657,7 @@ async def removegroup_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 async def startgroup_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Resume an existing source, or register it if it was only backfilled before."""
     if not is_admin(update.effective_user.id):
         await update.message.reply_text("🔒 Admin only.")
         return
@@ -7661,8 +7670,33 @@ async def startgroup_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except ValueError:
         await update.message.reply_text("❌ Invalid group ID.")
         return
-    _group_start(chat_id)
-    await update.message.reply_text(f"▶️ Group `{chat_id}` started. Auto-indexing active.", parse_mode="Markdown")
+    try:
+        chat = await context.bot.get_chat(chat_id)
+        member = await context.bot.get_chat_member(chat_id, context.bot.id)
+        bot_status = getattr(member, "status", "unknown")
+        if bot_status not in ("administrator", "creator"):
+            await update.message.reply_text(
+                "❌ Bot is group/channel admin nahi hai. Pehle admin banao, phir command dobara bhejo."
+            )
+            return
+        title = getattr(chat, "title", "") or getattr(chat, "username", "") or str(chat_id)
+        chat_type = getattr(chat, "type", "unknown")
+        # Register as a persistent dynamic source as well as clearing pause state.
+        # Previously /startgroup only cleared 'stopped' and could falsely report
+        # success for a source that had only been bulk-indexed, not watched.
+        _group_add(chat_id, title, chat_type)
+        await update.message.reply_text(
+            f"▶️ Source active: `{chat_id}`\n📝 {title}\n"
+            "🟢 New video/document auto-indexing ON.\n"
+            "Existing database index is preserved; no videos are forwarded or re-uploaded.",
+            parse_mode="Markdown",
+        )
+    except Exception as exc:
+        await update.message.reply_text(
+            f"❌ Source activate nahi hua: `{str(exc)[:250]}`\n"
+            "Bot ko target group/channel mein add karke admin banao, phir retry karo.",
+            parse_mode="Markdown",
+        )
 
 async def stopgroup_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
