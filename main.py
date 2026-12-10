@@ -1331,9 +1331,14 @@ async def _search_indexed_series_episode(message, context, tv_id, season_no, epi
             reply_markup=_grp_fallback_markup(context, f"{title} {wanted}"),
         )
         return
-    await _grp_auto_send_or_confirm(
-        context, message.chat.id, results,
-        f"{title} {wanted}", f"{title} {wanted}", user_id
+    # These rows came from an exact canonical episode-tag lookup, not the
+    # fuzzy movie search pipeline. Do not pass them to _grp_auto_send_or_confirm:
+    # that helper expects a `_score` field which raw database rows do not have.
+    # Send the exact indexed episode variants directly instead.
+    print(f"[SERIES-EPISODE-FOUND] title={title!r} tag={wanted} files={len(results)}")
+    await _grp_send_all_files(
+        message, context, message.chat.id, results, user_id,
+        f"{title} {wanted}",
     )
 
 
