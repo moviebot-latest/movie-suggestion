@@ -1314,19 +1314,31 @@ async def _search_indexed_series_episode(message, context, tv_id, season_no, epi
                 "INSERT OR IGNORE INTO missing_episode_requests (requester_id, series_title, season_no, episode_no, status, created_at) VALUES (?,?,?,?, 'open', ?)",
                 (int(user_id), title, int(season_no), int(episode_no), time.time()),
             )
+            req_rows = await asyncio.to_thread(
+                _db_grp_fetch,
+                "SELECT id, status FROM missing_episode_requests WHERE requester_id=? AND lower(series_title)=lower(?) AND season_no=? AND episode_no=? ORDER BY id DESC LIMIT 1",
+                (int(user_id), title, int(season_no), int(episode_no)),
+            )
+            request_id = req_rows[0]['id'] if req_rows else 'unknown'
+            req_status = req_rows[0]['status'] if req_rows else 'open'
             if inserted > 0 and ADMIN_ID:
                 await context.bot.send_message(
                     chat_id=ADMIN_ID,
-                    text=(f"📭 Missing episode request\nSeries: {title}\n"
-                          f"Season: {season_no}\nEpisode: {episode_no}\n"
-                          f"Requester: {user_id}\nStatus: open"),
+                    text=(f"📭 *Missing episode request*\nRequest ID: `{request_id}`\n"
+                          f"Series: {title}\nSeason: {season_no}\nEpisode: {episode_no}\n"
+                          f"Requester: `{user_id}`\nStatus: {req_status}\n\n"
+                          f"Close after verifying video: `/closerequest {request_id}`"),
+                    parse_mode="Markdown",
                 )
+            if not ADMIN_ID:
+                print("[MISSING-REQUEST] ADMIN_ID not configured; admin notification skipped")
         except Exception as req_err:
             print(f"⚠️ Missing-episode request save/notify failed: {req_err}")
         await message.reply_text(
-            f"📭 *{title} · {wanted}*\n\n"
-            "Ye episode Telegram index mein nahi mila. Admin ko request bhej di gayi hai (agar ADMIN_ID configured hai).\n"
-            "TMDB listing availability ka proof nahi hai.",
+            f"📨 *Request sent to admin*\n\n"
+            f"Series: {title}\nSeason: {season_no} · Episode: {episode_no}\n"
+            "Aapki request receive ho gayi hai. Admin check karega; please wait.\n"
+            "Video index mein milne aur verify hone par aapko update diya jayega.",
             parse_mode="Markdown",
             reply_markup=_grp_fallback_markup(context, f"{title} {wanted}"),
         )
@@ -8419,7 +8431,7 @@ def _log_handler_time(name, started):
 # ── Movie search (last — catch-all) ──
 application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, movie))
 
-print("✅ CineBot v12.6.5 Group 2 Diagnostics — Ready!")
+print("✅ CineBot v12.6.8 Missing Request Workflow — Ready!")
 print(f"   Groq AI: {'✅' if GROQ_API else '❌'}")
 print(f"   Groq SDK: {'✅' if _groq_sdk_client else '❌ (pip install groq)'}")
 print(f"   TMDB: {'✅' if TMDB_API else '⚠️ optional'}")
@@ -8463,6 +8475,43 @@ def _start_render_port_binder():
 _start_render_port_binder()
 
 
+async def missing_requests_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.effective_user or update.effective_user.id != ADMIN_ID:
+        await update.effective_message.reply_text("⛔ Admin only.")
+        return
+    rows = await asyncio.to_thread(_db_grp_fetch,
+        "SELECT id, requester_id, series_title, season_no, episode_no, created_at FROM missing_episode_requests WHERE status='open' ORDER BY created_at ASC LIMIT 50")
+    if not rows:
+        await update.effective_message.reply_text("✅ Koi open missing-episode request nahi hai.")
+        return
+    lines = ["📭 OPEN MISSING EPISODE REQUESTS"]
+    for r in rows:
+        lines.append(f"\n#{r['id']} · {r['series_title']} S{int(r['season_no']):02d}E{int(r['episode_no']):02d}\nRequester: {r['requester_id']}\nClose: /closerequest {r['id']}")
+    await update.effective_message.reply_text("\n".join(lines))
+
+async def close_missing_request_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.effective_user or update.effective_user.id != ADMIN_ID:
+        await update.effective_message.reply_text("⛔ Admin only.")
+        return
+    if not context.args or not context.args[0].isdigit():
+        await update.effective_message.reply_text("Usage: /closerequest REQUEST_ID")
+        return
+    rid = int(context.args[0])
+    rows = await asyncio.to_thread(_db_grp_fetch, "SELECT * FROM missing_episode_requests WHERE id=?", (rid,))
+    if not rows:
+        await update.effective_message.reply_text("Request ID nahi mila.")
+        return
+    r = rows[0]
+    if r['status'] == 'closed':
+        await update.effective_message.reply_text("Request pehle se closed hai.")
+        return
+    await asyncio.to_thread(_db_grp_execute, "UPDATE missing_episode_requests SET status='closed' WHERE id=?", (rid,))
+    try:
+        await context.bot.send_message(chat_id=int(r['requester_id']), text=f"✅ Update: {r['series_title']} S{int(r['season_no']):02d}E{int(r['episode_no']):02d} request #{rid} admin ne close kar di hai.")
+    except Exception as exc:
+        print(f"[MISSING-REQUEST-USER-NOTIFY-FAILED] request={rid}: {exc}")
+    await update.effective_message.reply_text(f"✅ Request #{rid} closed. User ko update bhejne ki koshish ki.")
+
 # --- Restored missing command registrations ---
 application.add_handler(CommandHandler("sourcecheck", sourcecheck_cmd))
 application.add_handler(CommandHandler(["addgroup", "addsource"], addgroup_cmd))
@@ -8489,3 +8538,6 @@ application.run_polling(
     allowed_updates=Update.ALL_TYPES,
     drop_pending_updates=False,
 )
+
+application.add_handler(CommandHandler("requests", missing_requests_cmd))
+application.add_handler(CommandHandler("closerequest", close_missing_request_cmd))
