@@ -1,5 +1,13 @@
 # CineBot — v12 source indexing maintenance release
 
+## v12.6.6 — Series index lookup fix
+
+- Fixed the TMDB series hub reporting `Indexed episodes found: 0` when matching episode records were present in the group index but upload captions contained promotional suffixes.
+- Added a dedicated title-token + season-tag lookup for series episode availability; it no longer depends on generic fuzzy-search similarity thresholds.
+- Updated exact episode selection to use the same direct index lookup, retaining quality/language variants and existing group records.
+- Existing database rows and original Telegram messages are not deleted.
+
+
 ## Preserved from v11
 
 - Existing movie/series search, TMDB/OMDb/Groq features, Healer, user data, group index schema, quality ranking and existing command aliases.

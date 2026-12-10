@@ -1160,11 +1160,53 @@ def _normalise_series_episode_tag(value):
     return f"S{int(match.group(1)):02d}E{int(match.group(2)):02d}" if match else ""
 
 
+def _series_index_rows(show_title: str, season_no: int, episode_no: int = None) -> list:
+    """Find series episodes directly in the index, without generic fuzzy-title thresholds.
+
+    Upload captions often append promotional text (for example, "use our bot for
+    latest movies...") to clean_title. Generic grp_search then gives a low title
+    similarity score and incorrectly hides real indexed episodes. This lookup
+    uses distinctive title tokens plus the canonical stored season prefix.
+    """
+    stop = {"the", "a", "an", "of", "in", "on", "at", "to", "and", "or", "series"}
+    words = [w for w in re.findall(r"\w+", str(show_title or "").lower()) if len(w) > 2 and w not in stop]
+    if not words:
+        return []
+    # Require the strongest available title token, then rank rows by how many
+    # title tokens they contain. This supports both clean titles and captions
+    # polluted with channel advertisements without matching unrelated episodes.
+    token = max(words, key=len)
+    season_prefix = f"S{int(season_no):02d}E%"
+    sql = "SELECT * FROM group_files WHERE lower(coalesce(clean_title,'')) LIKE ? AND upper(coalesce(episode,'')) LIKE ?"
+    params = [f"%{token}%", season_prefix]
+    rows = _db_grp_fetch(sql + " ORDER BY message_id DESC", tuple(params))
+    if not rows:
+        # Legacy rows may contain season tags with non-padded season numbers.
+        legacy = f"S{int(season_no)}E%"
+        rows = _db_grp_fetch(
+            "SELECT * FROM group_files WHERE lower(coalesce(clean_title,'')) LIKE ? AND upper(coalesce(episode,'')) LIKE ? ORDER BY message_id DESC",
+            (f"%{token}%", legacy),
+        )
+    # Prefer rows matching more of the canonical show name; keep every quality
+    # and language variant for the requested episode.
+    def title_score(row):
+        title = str(row.get("clean_title") or "").lower()
+        return sum(1 for word in words if word in title)
+    rows.sort(key=lambda row: (title_score(row), int(row.get("message_id") or 0)), reverse=True)
+    if episode_no is not None:
+        wanted = f"S{int(season_no):02d}E{int(episode_no):02d}"
+        rows = [row for row in rows if _normalise_series_episode_tag(row.get("episode")) == wanted]
+    return rows
+
+
 async def _series_indexed_episode_tags(show_title: str, season_no: int):
-    """Return positive-only evidence of episode tags present in the Telegram index."""
+    """Return indexed episode tags using direct season/title matching."""
     try:
-        rows = await asyncio.wait_for(grp_search(f"{show_title} S{season_no:02d}", limit=150), timeout=25)
-    except Exception:
+        rows = await asyncio.wait_for(
+            asyncio.to_thread(_series_index_rows, show_title, season_no), timeout=25
+        )
+    except Exception as exc:
+        print(f"[SERIES-INDEX-LOOKUP-ERROR] {show_title} S{season_no:02d}: {exc}")
         return set()
     return {_normalise_series_episode_tag(r.get("episode")) for r in rows if _normalise_series_episode_tag(r.get("episode"))}
 
@@ -1256,13 +1298,14 @@ async def _search_indexed_series_episode(message, context, tv_id, season_no, epi
         await message.reply_text("❌ Series title resolve nahi hua.")
         return
     title = detail.get("name") or detail.get("original_name") or ""
-    search_term = f"{title} S{season_no:02d}"
-    try:
-        results = await asyncio.wait_for(grp_search(search_term, limit=100), timeout=30)
-    except asyncio.TimeoutError:
-        results = []
     wanted = f"S{season_no:02d}E{episode_no:02d}"
-    results = [r for r in results if _normalise_series_episode_tag(r.get("episode")) == wanted]
+    try:
+        results = await asyncio.wait_for(
+            asyncio.to_thread(_series_index_rows, title, season_no, episode_no), timeout=30
+        )
+    except Exception as exc:
+        print(f"[SERIES-EPISODE-LOOKUP-ERROR] {title} {wanted}: {exc}")
+        results = []
     if not results:
         # Persist one request per user/series/season/episode; notify configured owner.
         try:
