@@ -3710,6 +3710,8 @@ _RE_YEAR     = re.compile(r'\b(19|20)\d{2}\b')
 # Accept common TV tags and Indian serial filename conventions.
 _RE_SE       = re.compile(r"\b(?:S\s*\d{1,2}\s*[-_. ]?\s*E\s*\d{1,5}|Season\s*\d{1,2}\s*Episode\s*\d{1,5}|S\s*\d{1,2}\s*Episode\s*\d{1,5})\b", re.I)
 _RE_EP_ONLY  = re.compile(r"\b(?:Episode|Ep|E)\s*[-_. ]?\s*(\d{1,5})\b", re.I)
+# Season packs such as "Panchayat S5 1080p" (no per-episode tag).
+_RE_SEASON_ONLY = re.compile(r"\b(?:Season\s*(\d{1,2})|S\s*(\d{1,2}))\b", re.I)
 _RE_JUNK     = re.compile(
     r'\b(NF|AMZN|DSNP|HMAX|HDTV|WEB|DL|DDP\d*[.\s]?\d*|AAC\d*[.\s]?\d*|'
     r'H[.\s]?26[45]|x26[45]|AV1|HEVC|AVC|10bit|HDR|SDR|DD\+?\s?5?[.\s]?1?|'
@@ -3725,6 +3727,7 @@ def _parse_caption(caption: str) -> dict:
     year_m = _RE_YEAR.search(text)
     season_m = _RE_SE.search(text)
     ep_m = _RE_EP_ONLY.search(text) if not season_m else None
+    season_only_m = _RE_SEASON_ONLY.search(text) if not season_m and not ep_m else None
     quality = quality_m.group(0).upper() if quality_m else "N/A"
     language = lang_m.group(0).title() if lang_m else "N/A"
     year = year_m.group(0) if year_m else ""
@@ -3741,9 +3744,14 @@ def _parse_caption(caption: str) -> dict:
     elif ep_m:
         # Episode-only serials are stored with season 00 (unknown), not guessed.
         season_ep = f"S00E{int(ep_m.group(1)):04d}"
+    elif season_only_m:
+        # A season-pack upload is searchable as the show title and tagged as
+        # SxxE0000 (episode unknown), rather than leaving "S5" in the title.
+        season_no = next((g for g in season_only_m.groups() if g), "0")
+        season_ep = f"S{int(season_no):02d}E0000"
 
     clean = text
-    for pattern in (_RE_QUALITY, _RE_LANG, _RE_YEAR, _RE_SE, _RE_EP_ONLY, _RE_JUNK):
+    for pattern in (_RE_QUALITY, _RE_LANG, _RE_YEAR, _RE_SE, _RE_EP_ONLY, _RE_SEASON_ONLY, _RE_JUNK):
         clean = pattern.sub("", clean)
     clean = re.sub(r"@\w+", "", clean)
     clean = re.sub(r"\b(?:episode|ep)\b", "", clean, flags=re.I)
@@ -3872,6 +3880,10 @@ async def grp_index_message(message) -> bool:
     # AI structured extraction (title + year + type + confidence, cross-checked vs regex)
     ai_info     = await _ai_extract_title_info(caption, parsed)
     clean_title = (ai_info["clean_title"] or raw_title).lower().strip()
+    # Never let AI re-attach a season/episode marker to the canonical show title.
+    clean_title = _RE_SEASON_ONLY.sub(" ", clean_title)
+    clean_title = _RE_SE.sub(" ", clean_title)
+    clean_title = re.sub(r"\s+", " ", clean_title).strip(" -_.")
     final_year  = ai_info["year"] or parsed["year"]
     content_type = "series" if parsed.get("season_ep") else ai_info["content_type"]
     confidence   = ai_info["confidence"]
@@ -3883,7 +3895,7 @@ async def grp_index_message(message) -> bool:
     file_type = "video" if message.video else "document"
 
     try:
-        await asyncio.to_thread(
+        inserted = await asyncio.to_thread(
             _db_grp_execute,
             """INSERT OR IGNORE INTO group_files
                (chat_id, message_id, file_id, file_name, clean_title,
@@ -3907,8 +3919,11 @@ async def grp_index_message(message) -> bool:
                 time.time(),
             )
         )
-        print(f"✅ Indexed: '{clean_title}' ({content_type}, AI conf {confidence:.0%}) from chat {message.chat.id} msg {message.message_id}")
-        return True
+        if inserted:
+            print(f"✅ Indexed: '{clean_title}' ({content_type}, AI conf {confidence:.0%}) from chat {message.chat.id} msg {message.message_id}")
+            return True
+        print(f"ℹ️ Duplicate ignored: chat={message.chat.id} msg={message.message_id}")
+        return False
     except Exception as e:
         print(f"⚠️ grp_index_message error: {e}")
         return False
@@ -4230,23 +4245,73 @@ def _grp_direct_link(chat_id: int, message_id: int) -> str:
 
 # ── Group message handler (auto-index incoming files) ──
 async def grp_file_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Auto-index new video/document posts from all eligible groups/channels."""
+    """Auto-index each new video from eligible groups/supergroups/channels.
+
+    Registered in handler group -1 so a conversation/catch-all handler cannot
+    consume the update first. Telegram still must deliver the update to the bot.
+    """
     msg = update.effective_message
-    if not msg:
+    if not msg or not getattr(msg, "chat", None):
         return
     chat_id = msg.chat.id
-    # Respect dynamic group management (/addgroup, /stopgroup, /startgroup)
-    # as well as legacy GROUP_IDS configuration.
+    chat_type = getattr(msg.chat, "type", "unknown")
     if not _group_is_watched(chat_id):
+        print(f"[INDEX-SKIP] source_not_watched chat={chat_id} type={chat_type} msg={msg.message_id}")
         return
-    if not (msg.video or msg.document):
+    if not _is_indexable_video_message(msg):
         return
-    indexed = await grp_index_message(msg)
-    if not indexed:
-        attachment = msg.video or msg.document
-        filename = getattr(attachment, "file_name", None) if attachment else None
-        if not (msg.caption or filename):
-            print(f"⚠️ Skipped media without caption/filename: chat={chat_id}, message={msg.message_id}")
+
+    attachment = getattr(msg, "video", None) or getattr(msg, "document", None)
+    filename = getattr(attachment, "file_name", "") if attachment else ""
+    caption = (getattr(msg, "caption", None) or filename or "").strip()
+    print(
+        f"[INDEX-INCOMING] chat={chat_id} title={getattr(msg.chat, 'title', '')!r} "
+        f"type={chat_type} msg={msg.message_id} media={'video' if msg.video else 'document'} "
+        f"caption={caption[:140]!r}"
+    )
+    if not caption:
+        print(f"[INDEX-SKIP] no_caption_or_filename chat={chat_id} msg={msg.message_id}")
+        return
+
+    try:
+        indexed = await grp_index_message(msg)
+        if not indexed:
+            # Distinguish duplicate from parse/database failures in logs.
+            existing = await asyncio.to_thread(
+                _db_grp_fetch,
+                "SELECT id FROM group_files WHERE chat_id=? AND message_id=? LIMIT 1",
+                (chat_id, msg.message_id),
+            )
+            if not existing:
+                print(f"[INDEX-FAILED] not_saved chat={chat_id} msg={msg.message_id} caption={caption[:140]!r}")
+            return
+
+        title_rows = await asyncio.to_thread(
+            _db_grp_fetch,
+            "SELECT clean_title, episode, quality, language, content_type FROM group_files WHERE chat_id=? AND message_id=? LIMIT 1",
+            (chat_id, msg.message_id),
+        )
+        details = title_rows[0] if title_rows else {}
+        chat_title = getattr(msg.chat, "title", "") or str(chat_id)
+        admin_text = (
+            "🆕 NEW VIDEO FOUND\n"
+            f"Group: {chat_title}\n"
+            f"Group ID: {chat_id}\n"
+            f"Message ID: {msg.message_id}\n"
+            f"Title: {details.get('clean_title') or caption[:120]}\n"
+            f"Episode: {details.get('episode') or 'N/A'}\n"
+            f"Quality: {details.get('quality') or 'N/A'} | Language: {details.get('language') or 'N/A'}\n"
+            f"Type: {details.get('content_type') or 'unknown'}\n"
+            f"Indexed: {now_ist().strftime('%d-%m-%Y %I:%M:%S %p')} IST"
+        )
+        if ADMIN_ID:
+            try:
+                await context.bot.send_message(chat_id=ADMIN_ID, text=admin_text)
+            except Exception as notify_error:
+                print(f"[INDEX-NOTIFY-FAILED] admin={ADMIN_ID} chat={chat_id} msg={msg.message_id}: {notify_error}")
+        print(f"[INDEX-SUCCESS] chat={chat_id} msg={msg.message_id} title={details.get('clean_title')!r}")
+    except Exception as exc:
+        print(f"[INDEX-ERROR] chat={chat_id} msg={msg.message_id}: {type(exc).__name__}: {exc}")
 
 
 # ── /index_channel command — bulk index existing messages ──
@@ -7469,6 +7534,51 @@ async def post_init(application):
 
 
 # --- Restored group-management handlers (preserved from working build) ---
+async def sourcecheck_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Check Telegram access/admin state and local indexing state for one source."""
+    if not is_admin(update.effective_user.id):
+        await update.message.reply_text("🔒 Admin only.")
+        return
+    if not context.args:
+        await update.message.reply_text("Usage: /sourcecheck CHAT_ID")
+        return
+    try:
+        chat_id = int(context.args[0])
+        chat = await context.bot.get_chat(chat_id)
+        member = await context.bot.get_chat_member(chat_id, context.bot.id)
+        status = getattr(member, "status", "unknown")
+        rights = getattr(member, "can_post_messages", None)
+        count_rows = await asyncio.to_thread(
+            _db_grp_fetch,
+            "SELECT COUNT(*) AS cnt, MAX(indexed_at) AS last FROM group_files WHERE chat_id=?",
+            (chat_id,),
+        )
+        stats = count_rows[0] if count_rows else {"cnt": 0, "last": None}
+        state = _load_group_state()
+        stopped = str(chat_id) in {str(x) for x in state.get("stopped", [])}
+        auto_all = os.getenv("AUTO_INDEX_ALL_GROUPS", "1").strip().lower() in {"1", "true", "yes", "on"}
+        watched = _group_is_watched(chat_id)
+        chat_title = getattr(chat, "title", "") or getattr(chat, "username", "") or str(chat_id)
+        last = datetime.fromtimestamp(stats["last"], tz=IST).strftime("%d-%m-%Y %I:%M %p") if stats.get("last") else "Never"
+        text = (
+            "🔎 SOURCE CHECK\n"
+            f"Name: {chat_title}\nID: {chat_id}\nType: {getattr(chat, 'type', 'unknown')}\n"
+            f"Bot status: {status}\n"
+            f"AUTO_INDEX_ALL_GROUPS: {'ON' if auto_all else 'OFF'}\n"
+            f"Watched by code: {'YES' if watched else 'NO'}\n"
+            f"Paused: {'YES' if stopped else 'NO'}\n"
+            f"Indexed files: {stats.get('cnt', 0)}\nLast indexed: {last}\n"
+        )
+        if status not in ("administrator", "creator"):
+            text += "\n⚠️ Bot admin nahi hai. Group privacy mode ke saath sab messages receive na ho sakte hain; bot ko admin banao."
+        elif getattr(chat, "type", "") == "channel" and rights is False:
+            text += "\n⚠️ Channel mein post access rights missing hain."
+        text += "\nNote: Bot API privacy settings/update delivery ko remotely verify nahi kar sakta."
+        await update.message.reply_text(text)
+    except Exception as exc:
+        await update.message.reply_text(f"❌ Source check failed: {type(exc).__name__}: {str(exc)[:300]}")
+
+
 async def addgroup_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """/addgroup CHAT_ID [limit] — add a group to the dynamic watch list.
     If limit is supplied, immediately start a background index of that many
@@ -8213,7 +8323,7 @@ application.add_handler(MessageHandler(
     (filters.VIDEO | filters.Document.ALL)
     & (filters.ChatType.GROUPS | filters.ChatType.CHANNEL),
     grp_file_handler,
-))
+), group=-1)
 
 # ── Voice search (transcribe then run through the same search pipeline) ──
 application.add_handler(MessageHandler(filters.VOICE, voice_search_handler))
@@ -8228,7 +8338,7 @@ def _log_handler_time(name, started):
 # ── Movie search (last — catch-all) ──
 application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, movie))
 
-print("✅ CineBot v12.6.2 Final — Ready!")
+print("✅ CineBot v12.6.3 Group Index Hardened — Ready!")
 print(f"   Groq AI: {'✅' if GROQ_API else '❌'}")
 print(f"   Groq SDK: {'✅' if _groq_sdk_client else '❌ (pip install groq)'}")
 print(f"   TMDB: {'✅' if TMDB_API else '⚠️ optional'}")
@@ -8273,6 +8383,7 @@ _start_render_port_binder()
 
 
 # --- Restored missing command registrations ---
+application.add_handler(CommandHandler("sourcecheck", sourcecheck_cmd))
 application.add_handler(CommandHandler(["addgroup", "addsource"], addgroup_cmd))
 application.add_handler(CommandHandler(["allgroups", "sources"], allgroups_cmd))
 application.add_handler(CommandHandler(["removegroup", "removesource"], removegroup_cmd))

@@ -1,4 +1,4 @@
-# CineBot v12.6.2 Final
+# CineBot v12.6.3 Group Index Hardened
 
 ## Deploy on Render
 
@@ -13,7 +13,7 @@
 | Variable | Required | Purpose |
 |---|---:|---|
 | `TOKEN` | Yes | Telegram bot token from BotFather |
-| `ADMIN_ID` | Recommended | Your Telegram numeric user ID; required for missing-episode admin alerts |
+| `ADMIN_ID` | Yes for admin alerts | Your Telegram numeric user ID; used for missing-episode and NEW VIDEO FOUND notifications |
 | `GROUP_IDS` | Optional | Comma-separated source chat IDs used when `AUTO_INDEX_ALL_GROUPS=0` |
 | `AUTO_INDEX_ALL_GROUPS` | Optional | Defaults to `1`; indexes new media posts from every group/channel where the bot receives updates. Set `0` for an explicit source allow-list |
 | `GROQ_API` | Optional | Groq API key for AI title cleanup, typo correction and AI features |
@@ -31,9 +31,13 @@ Default source IDs (used only when `GROUP_IDS` is not set):
 ## Telegram source setup
 
 - Add the bot to each group/channel from which you want new videos indexed.
-- Make the bot an **administrator** in each source (especially channels); Telegram privacy and membership settings affect which updates the bot receives.
+- Make the bot an **administrator** in each source (especially channels); otherwise group privacy settings can prevent delivery of ordinary media posts. The bot must be able to receive source updates.
 - With `AUTO_INDEX_ALL_GROUPS=1` (default), new video/document posts are indexed from every group/channel where the bot receives updates. Use `/stopgroup CHAT_ID` to pause a source.
 - With `AUTO_INDEX_ALL_GROUPS=0`, only `GROUP_IDS` and sources added using `/addsource` are indexed.
+- `/sourcecheck CHAT_ID` checks bot membership/admin status, auto-index setting, pause state, and indexed count for a source.
+- `/grpstats` reports each group separately. The database keys every record by `(chat_id, message_id)`.
+- Each newly indexed upload sends the admin a `NEW VIDEO FOUND` notice with group, message ID, title, episode, quality and time.
+- Season-pack names such as `Panchayat S5` / `Panchayat Season 5` are normalized to the show title and tagged as season 5.
 - Historical backfill is intentionally disabled. The bot does not forward, copy, or re-upload old source messages.
 - Only one active polling instance may use the same bot token. Stop duplicate Render services/workers before starting this one.
 
@@ -43,4 +47,4 @@ Without both Turso variables, the bot falls back to local SQLite/JSON files. Ren
 
 ## Important
 
-The source passed offline static and parser checks. Live Telegram, API credentials, Turso and Render deployment were not tested because they require your private credentials and deployed environment.
+The source passed offline syntax and parser checks. Live Telegram update delivery, bot admin permissions, API credentials, Turso and Render deployment must be verified in your deployed environment.

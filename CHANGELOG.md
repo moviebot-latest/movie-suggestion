@@ -110,3 +110,14 @@
 - `/stopgroup CHAT_ID` remains an opt-out for an individual chat. Set `AUTO_INDEX_ALL_GROUPS=0` to return to the explicit `GROUP_IDS` + `/addsource` allow-list.
 - Added a diagnostic log when a media post has neither caption nor filename and cannot be meaningfully titled for search.
 - Historical backfill remains disabled; this release does not fetch arbitrary old chat history or forward/copy/re-upload messages.
+
+
+## v12.6.3 — Group 2 auto-index hardening
+
+- Registered the group/channel media indexer in an earlier handler priority so conversation handlers cannot consume eligible media updates first.
+- Added structured incoming/skipped/failed/success logs with source chat ID and message ID.
+- Added admin `NEW VIDEO FOUND` notifications with group title/ID, message ID, normalized title, episode, quality, language and timestamp. Duplicate `(chat_id, message_id)` rows are ignored and do not trigger a new-video alert.
+- Added `/sourcecheck CHAT_ID` to inspect Telegram access/admin status, watched/paused state and per-source indexed count.
+- Added season-pack parsing for `S5` / `Season 5` names so `Panchayat S5` indexes under the canonical title `Panchayat` with season metadata.
+- Kept group indexes separated by `chat_id`; no existing rows are cleared, and no source messages are deleted, forwarded, copied or re-uploaded.
+- Offline syntax and parser tests passed. Live Group 2 delivery cannot be proven without the deployed bot's Telegram permissions and runtime logs.
