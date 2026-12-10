@@ -102,3 +102,11 @@
 - Corrected `/addsource`, `/grpstats`, and `/help` text so it no longer suggests unsupported historical backfill or single-file scanning.
 - Offline checks: Python syntax/compileall, unresolved-global static scan, sliding-window limiter behavior, five episode parser cases, and ZIP integrity passed.
 - Not verified: live Telegram permissions/updates, Groq/TMDB/OMDb credentials, Turso connectivity, and Render deployment. These require the user's deployment environment.
+
+
+## v12.6.3 — all-source live auto-indexing
+
+- Added `AUTO_INDEX_ALL_GROUPS=1` by default: new video/document posts are indexed from every group/channel where the bot receives updates, not only the two default source IDs.
+- `/stopgroup CHAT_ID` remains an opt-out for an individual chat. Set `AUTO_INDEX_ALL_GROUPS=0` to return to the explicit `GROUP_IDS` + `/addsource` allow-list.
+- Added a diagnostic log when a media post has neither caption nor filename and cannot be meaningfully titled for search.
+- Historical backfill remains disabled; this release does not fetch arbitrary old chat history or forward/copy/re-upload messages.

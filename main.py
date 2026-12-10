@@ -345,9 +345,17 @@ def _is_group_stopped(chat_id: int) -> bool:
 
 
 def _group_is_watched(chat_id: int) -> bool:
-    """Only index explicitly configured source chats; never ingest every chat by accident."""
+    """Check whether an incoming source chat may be indexed.
+
+    AUTO_INDEX_ALL_GROUPS=1 (default) enables indexing from every group/channel
+    where Telegram delivers a media post to this bot. Individual chats can still
+    be paused with /stopgroup. Set AUTO_INDEX_ALL_GROUPS=0 to use the explicit
+    GROUP_IDS + /addsource allow-list instead.
+    """
     if _is_group_stopped(chat_id):
         return False
+    if os.getenv("AUTO_INDEX_ALL_GROUPS", "1").strip().lower() in {"1", "true", "yes", "on"}:
+        return True
     state = _load_group_state()
     dynamic_groups = state.get("groups", {})
     removed_env = {str(item) for item in state.get("removed_env", [])}
@@ -4222,7 +4230,7 @@ def _grp_direct_link(chat_id: int, message_id: int) -> str:
 
 # ── Group message handler (auto-index incoming files) ──
 async def grp_file_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Auto-index new video/document posts from explicitly watched groups and channels."""
+    """Auto-index new video/document posts from all eligible groups/channels."""
     msg = update.effective_message
     if not msg:
         return
@@ -4233,7 +4241,12 @@ async def grp_file_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if not (msg.video or msg.document):
         return
-    await grp_index_message(msg)
+    indexed = await grp_index_message(msg)
+    if not indexed:
+        attachment = msg.video or msg.document
+        filename = getattr(attachment, "file_name", None) if attachment else None
+        if not (msg.caption or filename):
+            print(f"⚠️ Skipped media without caption/filename: chat={chat_id}, message={msg.message_id}")
 
 
 # ── /index_channel command — bulk index existing messages ──
