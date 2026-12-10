@@ -537,11 +537,85 @@ def is_maintenance(): return load_json("maintenance", {"active": False}).get("ac
 #                  AUTO DELETE HELPER
 # ═══════════════════════════════════════════════════════════════════
 async def auto_delete(msg, delay=60, user_data=None, key=None):
+    """Delete a non-persistent bot message after its requested lifetime."""
     await asyncio.sleep(delay)
     try: await msg.delete()
     except Exception: pass
     if user_data is not None and key is not None:
         user_data.pop(key, None)
+
+
+async def _expire_delivered_video(bot, chat_id: int, message_id: int):
+    """Persisted expiry is handled by the background expiry worker."""
+    # Kept as a compatibility wrapper for older call sites.
+    await asyncio.sleep(0)
+
+
+def _schedule_video_expiry(bot, sent_message, chat_id: int):
+    """Persist expiry so a Render restart does not silently lose the timer."""
+    if sent_message is None or not getattr(sent_message, "message_id", None):
+        return
+    now = time.time()
+    try:
+        _db_grp_execute(
+            "INSERT OR REPLACE INTO delivered_video_expiries "
+            "(chat_id, message_id, warning_at, expires_at, warned) VALUES (?,?,?,?,0)",
+            (int(chat_id), int(sent_message.message_id), now + 28 * 60, now + 30 * 60),
+        )
+    except Exception as exc:
+        print(f"[VIDEO-EXPIRY-PERSIST-FAILED] chat={chat_id} message={sent_message.message_id}: {exc}")
+
+
+async def _video_expiry_worker(bot):
+    """Restore and process video expiry deadlines across process restarts."""
+    while True:
+        try:
+            now = time.time()
+            due_warnings = await asyncio.to_thread(
+                _db_grp_fetch,
+                "SELECT chat_id,message_id FROM delivered_video_expiries WHERE warned=0 AND warning_at<=?",
+                (now,),
+            )
+            for row in due_warnings:
+                chat_id, message_id = int(row["chat_id"]), int(row["message_id"])
+                try:
+                    await bot.send_message(
+                        chat_id=chat_id,
+                        text="⚠️ This video will be deleted in 2 minutes. Please save it if you want to keep it.",
+                    )
+                    await asyncio.to_thread(
+                        _db_grp_execute,
+                        "UPDATE delivered_video_expiries SET warned=1 WHERE chat_id=? AND message_id=?",
+                        (chat_id, message_id),
+                    )
+                except Exception as exc:
+                    print(f"[VIDEO-EXPIRY-WARNING-FAILED] chat={chat_id} message={message_id}: {exc}")
+                    # Mark warned to avoid spamming on every worker pass.
+                    await asyncio.to_thread(
+                        _db_grp_execute,
+                        "UPDATE delivered_video_expiries SET warned=1 WHERE chat_id=? AND message_id=?",
+                        (chat_id, message_id),
+                    )
+            due_deletes = await asyncio.to_thread(
+                _db_grp_fetch,
+                "SELECT chat_id,message_id FROM delivered_video_expiries WHERE expires_at<=?",
+                (now,),
+            )
+            for row in due_deletes:
+                chat_id, message_id = int(row["chat_id"]), int(row["message_id"])
+                try:
+                    await bot.delete_message(chat_id=chat_id, message_id=message_id)
+                except Exception as exc:
+                    print(f"[VIDEO-EXPIRY-DELETE-FAILED] chat={chat_id} message={message_id}: {exc}")
+                finally:
+                    await asyncio.to_thread(
+                        _db_grp_execute,
+                        "DELETE FROM delivered_video_expiries WHERE chat_id=? AND message_id=?",
+                        (chat_id, message_id),
+                    )
+        except Exception as exc:
+            print(f"[VIDEO-EXPIRY-WORKER-ERROR] {exc}")
+        await asyncio.sleep(20)
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -3730,6 +3804,14 @@ def _grp_init_db():
             );
             CREATE INDEX IF NOT EXISTS idx_gf_title ON group_files(clean_title);
             CREATE INDEX IF NOT EXISTS idx_gf_chat  ON group_files(chat_id);
+            CREATE TABLE IF NOT EXISTS delivered_video_expiries (
+                chat_id INTEGER NOT NULL,
+                message_id INTEGER NOT NULL,
+                warning_at REAL NOT NULL,
+                expires_at REAL NOT NULL,
+                warned INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(chat_id, message_id)
+            );
             CREATE TABLE IF NOT EXISTS missing_episode_requests (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 requester_id INTEGER NOT NULL,
@@ -3739,6 +3821,15 @@ def _grp_init_db():
                 status TEXT NOT NULL DEFAULT 'open',
                 created_at REAL NOT NULL,
                 UNIQUE(requester_id, series_title, season_no, episode_no)
+            );
+            CREATE TABLE IF NOT EXISTS missing_movie_requests (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                requester_id INTEGER NOT NULL,
+                movie_title TEXT NOT NULL,
+                year TEXT DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'open',
+                created_at REAL NOT NULL,
+                UNIQUE(requester_id, movie_title, year)
             );
         """)
         # Migration: add newer columns if upgrading from an older DB
@@ -3981,6 +4072,61 @@ async def grp_index_message(message) -> bool:
         )
         if inserted:
             print(f"✅ Indexed: '{clean_title}' ({content_type}, AI conf {confidence:.0%}) from chat {message.chat.id} msg {message.message_id}")
+            # Resolve movie requests only for a high-confidence normalized title match.
+            if content_type == "movie" and not parsed.get("season_ep"):
+                movie_requests = await asyncio.to_thread(
+                    _db_grp_fetch,
+                    "SELECT id, requester_id, movie_title, year FROM missing_movie_requests WHERE status='open'",
+                )
+                norm_indexed = re.sub(r"[^a-z0-9]+", "", clean_title.lower())
+                for req in movie_requests:
+                    norm_requested = re.sub(r"[^a-z0-9]+", "", str(req.get("movie_title") or "").lower())
+                    similarity = difflib.SequenceMatcher(None, norm_requested, norm_indexed).ratio() if norm_requested and norm_indexed else 0
+                    year_ok = not req.get("year") or not final_year or str(req.get("year")) == str(final_year)
+                    if similarity >= 0.92 and year_ok:
+                        changed = await asyncio.to_thread(
+                            _db_grp_execute,
+                            "UPDATE missing_movie_requests SET status='closed' WHERE id=? AND status='open'",
+                            (int(req["id"]),),
+                        )
+                        if changed:
+                            try:
+                                await message.get_bot().send_message(
+                                    chat_id=int(req["requester_id"]),
+                                    text=f"✅ Movie found! {req['movie_title']} is now available in the index. Request #{req['id']} closed.",
+                                )
+                            except Exception as notify_exc:
+                                print(f"[MOVIE-REQUEST-RESOLVE-NOTIFY-FAILED] request={req['id']}: {notify_exc}")
+            # Resolve an open episode request only on an exact parsed season/episode
+            # tag plus a conservative title match; never close on title-only guesses.
+            episode_tag = str(parsed.get("season_ep") or "").upper()
+            tag_match = re.search(r"S(\d{1,2})E(\d{1,5})", episode_tag)
+            if tag_match:
+                season_no, episode_no = int(tag_match.group(1)), int(tag_match.group(2))
+                open_rows = await asyncio.to_thread(
+                    _db_grp_fetch,
+                    "SELECT id, requester_id, series_title FROM missing_episode_requests "
+                    "WHERE status='open' AND season_no=? AND episode_no=?",
+                    (season_no, episode_no),
+                )
+                for req in open_rows:
+                    req_title = re.sub(r"[^a-z0-9]+", "", str(req.get("series_title") or "").lower())
+                    indexed_title = re.sub(r"[^a-z0-9]+", "", clean_title.lower())
+                    if req_title and indexed_title and (req_title == indexed_title or req_title in indexed_title or indexed_title in req_title):
+                        changed = await asyncio.to_thread(
+                            _db_grp_execute,
+                            "UPDATE missing_episode_requests SET status='closed' WHERE id=? AND status='open'",
+                            (int(req["id"]),),
+                        )
+                        if changed:
+                            try:
+                                await message.get_bot().send_message(
+                                    chat_id=int(req["requester_id"]),
+                                    text=(f"✅ Episode found! {req['series_title']} S{season_no:02d}E{episode_no:02d} "
+                                          f"is now available in the index. Request #{req['id']} closed."),
+                                )
+                            except Exception as notify_exc:
+                                print(f"[REQUEST-RESOLVE-NOTIFY-FAILED] request={req['id']}: {notify_exc}")
             return True
         print(f"ℹ️ Duplicate ignored: chat={message.chat.id} msg={message.message_id}")
         return False
@@ -4546,7 +4692,8 @@ def _grp_file_caption(r: dict, serial_no: int = None, total: int = None) -> str:
         + f"🎬 *{r['clean_title'].title()}*"
         + (f" `({year})`" if year else "")
         + (f" `[{episode}]`" if episode else "") + "\n"
-        f"📺 `{quality}` | 🌐 `{language}` | 💾 `{size_str}`"
+        f"📺 `{quality}` | 🌐 `{language}` | 💾 `{size_str}`\n"
+        "🤖 [@LatesttMoviebot](https://t.me/LatesttMoviebot)"
     )
 
 
@@ -4558,20 +4705,22 @@ async def _grp_send_one_file(context, chat_id, r: dict, serial_no: int = None, t
     caption = _grp_file_caption(r, serial_no=serial_no, total=total)
     try:
         if r.get("file_type") == "video":
-            await context.bot.send_video(
+            sent = await context.bot.send_video(
                 chat_id=chat_id, video=file_id, caption=caption, parse_mode="Markdown",
             )
         else:
-            await context.bot.send_document(
+            sent = await context.bot.send_document(
                 chat_id=chat_id, document=file_id, caption=caption, parse_mode="Markdown",
             )
+        _schedule_video_expiry(context.bot, sent, chat_id)
         return True
     except Exception as e:
         print(f"⚠️ Send file_id failed: {e}")
         try:
-            await context.bot.send_document(
+            sent = await context.bot.send_document(
                 chat_id=chat_id, document=file_id, caption=caption, parse_mode="Markdown",
             )
+            _schedule_video_expiry(context.bot, sent, chat_id)
             return True
         except Exception:
             return False
@@ -7512,7 +7661,9 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "━━━━━━━━━━━━━━━━━━\n"
         "🛠 *Utility*\n"
         "🧹 /clean        — Delete your message\n"
-        "❌ /cancel       — Cancel current action\n\n"
+        "❌ /cancel       — Cancel current action\n"
+        "⏳ Delivered indexed videos expire after 30 minutes (warning at 28 minutes)\n"
+        "🤖 Every delivered file includes @LatesttMoviebot link\n\n"
         "━━━━━━━━━━━━━━━━━━\n"
         "👑 *Admin Only*\n"
         "👑 /admin        — Admin panel\n"
@@ -7528,6 +7679,11 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "📊 /serverstats  — Uptime stats\n"
         "🔧 /healerlog    — Domain heal history\n"
         "📢 /sendalert    — Alert all users\n"
+        "📭 /requests     — View open missing-episode requests\n"
+        "🎬 /requestmovie <title> [year] — Request a missing movie\n"
+        "🎞 /movierequests — View open movie requests (admin)\n"
+        "✅ /closemovierequest <id> — Close a movie request (admin)\n"
+        "✅ /closerequest <request_id> — Close an episode request and notify requester\n"
         "👑 /addadmin     — Add admin\n"
         "🚫 /removeadmin  — Remove admin\n"
         "📋 /admins       — List admins\n\n"
@@ -7613,6 +7769,9 @@ async def post_init(application):
         print(f"✅ Auto-index sources: env={WATCHED_GROUP_IDS}, dynamic={len(_dynamic_sources)}")
     else:
         print("ℹ️ No auto-index sources configured. Add sources with /addsource.")
+
+    # Persistent delivered-video expiry worker (survives process restarts when DB is persistent).
+    asyncio.create_task(_video_expiry_worker(application.bot))
 
     # Auto server checker (uses healer internally)
     asyncio.create_task(auto_server_checker(application.bot, ADMIN_ID))
@@ -8431,7 +8590,7 @@ def _log_handler_time(name, started):
 # ── Movie search (last — catch-all) ──
 application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, movie))
 
-print("✅ CineBot v12.6.8 Missing Request Workflow — Ready!")
+print("✅ CineBot v12.7.0 Video Expiry + Bot Mention — Ready!")
 print(f"   Groq AI: {'✅' if GROQ_API else '❌'}")
 print(f"   Groq SDK: {'✅' if _groq_sdk_client else '❌ (pip install groq)'}")
 print(f"   TMDB: {'✅' if TMDB_API else '⚠️ optional'}")
@@ -8475,6 +8634,80 @@ def _start_render_port_binder():
 _start_render_port_binder()
 
 
+async def request_movie_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Let any user request a movie that is not currently indexed."""
+    user = update.effective_user
+    msg = update.effective_message
+    raw = " ".join(context.args).strip() if context.args else ""
+    if not user or not raw:
+        await msg.reply_text("Usage: /requestmovie Movie Name [Year]")
+        return
+    year_match = re.search(r"\b(19|20)\d{2}\b", raw)
+    year = year_match.group(0) if year_match else ""
+    title = (raw[:year_match.start()] + raw[year_match.end():]).strip(" -()") if year_match else raw
+    if len(title) < 2:
+        await msg.reply_text("Movie ka naam sahi se bhejein. Usage: /requestmovie Movie Name [Year]")
+        return
+    # Do not create a request if a strong matching movie already exists in the index.
+    rows = await asyncio.to_thread(_db_grp_fetch,
+        "SELECT clean_title, year FROM group_files WHERE content_type='movie' ORDER BY indexed_at DESC LIMIT 3000")
+    norm = re.sub(r"[^a-z0-9]+", "", title.lower())
+    for row in rows:
+        candidate = re.sub(r"[^a-z0-9]+", "", str(row.get("clean_title") or "").lower())
+        score = difflib.SequenceMatcher(None, norm, candidate).ratio() if norm and candidate else 0
+        if score >= 0.92 and (not year or not row.get("year") or str(row.get("year")) == year):
+            await msg.reply_text(f"✅ {title} already appears in the index. Search the movie title in the bot.")
+            return
+    await asyncio.to_thread(_db_grp_execute,
+        "INSERT OR IGNORE INTO missing_movie_requests (requester_id,movie_title,year,status,created_at) VALUES (?,?,?,'open',?)",
+        (int(user.id), title, year, time.time()))
+    saved = await asyncio.to_thread(_db_grp_fetch,
+        "SELECT id,status FROM missing_movie_requests WHERE requester_id=? AND lower(movie_title)=lower(?) AND year=? ORDER BY id DESC LIMIT 1",
+        (int(user.id), title, year))
+    rid = saved[0]["id"] if saved else "unknown"
+    if saved and saved[0]["status"] == "open" and ADMIN_ID:
+        try:
+            await context.bot.send_message(chat_id=ADMIN_ID,
+                text=f"🎬 *Missing movie request*\nRequest ID: `{rid}`\nMovie: {title}\nYear: {year or 'Not specified'}\nRequester: `{user.id}`\nStatus: OPEN\nClose: `/closemovierequest {rid}`",
+                parse_mode="Markdown")
+        except Exception as exc:
+            print(f"[MOVIE-REQUEST-ADMIN-NOTIFY-FAILED] request={rid}: {exc}")
+    await msg.reply_text(f"📨 Request sent to admin. Please wait.\nMovie: {title}\nRequest ID: {rid}\nVideo index mein milne par aapko notification diya jayega.")
+
+
+async def movie_requests_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.effective_user or update.effective_user.id != ADMIN_ID:
+        await update.effective_message.reply_text("⛔ Admin only."); return
+    rows = await asyncio.to_thread(_db_grp_fetch,
+        "SELECT id,requester_id,movie_title,year FROM missing_movie_requests WHERE status='open' ORDER BY created_at ASC LIMIT 50")
+    if not rows:
+        await update.effective_message.reply_text("✅ Koi open movie request nahi hai."); return
+    lines = ["🎬 OPEN MOVIE REQUESTS"]
+    for r in rows:
+        lines.append(f"\n#{r['id']} · {r['movie_title']} {r.get('year') or ''}\nRequester: {r['requester_id']}\nClose: /closemovierequest {r['id']}")
+    await update.effective_message.reply_text("\n".join(lines))
+
+
+async def close_movie_request_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.effective_user or update.effective_user.id != ADMIN_ID:
+        await update.effective_message.reply_text("⛔ Admin only."); return
+    if not context.args or not context.args[0].isdigit():
+        await update.effective_message.reply_text("Usage: /closemovierequest REQUEST_ID"); return
+    rid = int(context.args[0])
+    rows = await asyncio.to_thread(_db_grp_fetch, "SELECT * FROM missing_movie_requests WHERE id=?", (rid,))
+    if not rows:
+        await update.effective_message.reply_text("Movie request ID nahi mila."); return
+    r = rows[0]
+    if r["status"] == "closed":
+        await update.effective_message.reply_text("Request pehle se closed hai."); return
+    await asyncio.to_thread(_db_grp_execute, "UPDATE missing_movie_requests SET status='closed' WHERE id=?", (rid,))
+    try:
+        await context.bot.send_message(chat_id=int(r["requester_id"]), text=f"✅ Update: {r['movie_title']} movie request #{rid} admin ne close kar di hai.")
+    except Exception as exc:
+        print(f"[MOVIE-REQUEST-USER-NOTIFY-FAILED] request={rid}: {exc}")
+    await update.effective_message.reply_text(f"✅ Movie request #{rid} closed.")
+
+
 async def missing_requests_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.effective_user or update.effective_user.id != ADMIN_ID:
         await update.effective_message.reply_text("⛔ Admin only.")
@@ -8513,6 +8746,12 @@ async def close_missing_request_cmd(update: Update, context: ContextTypes.DEFAUL
     await update.effective_message.reply_text(f"✅ Request #{rid} closed. User ko update bhejne ki koshish ki.")
 
 # --- Restored missing command registrations ---
+application.add_handler(CommandHandler("requests", missing_requests_cmd))
+application.add_handler(CommandHandler("closerequest", close_missing_request_cmd))
+application.add_handler(CommandHandler("requestmovie", request_movie_cmd))
+application.add_handler(CommandHandler("movierequests", movie_requests_cmd))
+application.add_handler(CommandHandler("closemovierequest", close_movie_request_cmd))
+
 application.add_handler(CommandHandler("sourcecheck", sourcecheck_cmd))
 application.add_handler(CommandHandler(["addgroup", "addsource"], addgroup_cmd))
 application.add_handler(CommandHandler(["allgroups", "sources"], allgroups_cmd))
@@ -8539,5 +8778,3 @@ application.run_polling(
     drop_pending_updates=False,
 )
 
-application.add_handler(CommandHandler("requests", missing_requests_cmd))
-application.add_handler(CommandHandler("closerequest", close_missing_request_cmd))

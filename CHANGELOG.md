@@ -136,3 +136,28 @@
 - If a valid video arrives without a caption or document filename, the admin receives a clear warning with group ID and message ID; the bot does not invent a misleading title.
 - Existing group index rows and original source messages are untouched.
 - Live Group 2 delivery still must be verified from the deployed Render logs and `/sourcecheck`; source code alone cannot prove Telegram is delivering updates.
+
+
+## v12.7.0 — delivered-video expiry and bot attribution
+- Added a clickable `@LatesttMoviebot` link to captions on indexed files delivered by the group-index search/send flow.
+- The bot-delivered copy is scheduled for deletion after 30 minutes; a warning is sent at 28 minutes. The warning message is auto-deleted after 60 seconds.
+- Only the message sent by this bot to the requesting chat is targeted. Source-group originals and stored index rows are not deleted.
+- Existing temporary bot messages that already use the shared `auto_delete` helper retain their 60-second behavior; important/help/admin messages are not globally force-deleted.
+- Expiry timers are in-memory asyncio tasks and can be lost if the Render process restarts before the 30-minute deadline.
+- Offline checks: Python syntax compilation and ZIP integrity. Live Telegram send/delete permissions and deployment behavior require verification on the user's bot.
+
+
+## v12.7.1 — persistent expiry and request resolution
+- Persisted delivered-video expiry deadlines in the group index database.
+- Added background worker to restore 28-minute warnings and 30-minute deletion after restarts.
+- Added conservative auto-close for open missing-episode requests when a newly indexed item has an explicit matching SxxEyy tag and title.
+- Source-group originals are not touched.
+
+## v12.7.2 — Movie Missing-Request Workflow
+- Added `/requestmovie <title> [year]` for users to request an unindexed movie.
+- Added admin-only `/movierequests` and `/closemovierequest <id>` commands.
+- Added persistent `missing_movie_requests` table; existing database tables and records are preserved.
+- Movie requests notify the configured `ADMIN_ID` and requester receives an acknowledgement.
+- Newly indexed movie records can auto-close matching open requests only when normalized title similarity is at least 0.92 and the supplied year does not conflict.
+- Added movie request commands to `/help`.
+- Existing episode request workflow remains available.

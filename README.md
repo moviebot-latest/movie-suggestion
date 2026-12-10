@@ -48,3 +48,18 @@ Without both Turso variables, the bot falls back to local SQLite/JSON files. Ren
 ## Important
 
 The source passed offline syntax and parser checks. Live Telegram update delivery, bot admin permissions, API credentials, Turso and Render deployment must be verified in your deployed environment.
+
+
+## v12.7.1 complete workflow notes
+- Preserves the existing Group 1 / Group 2 indexing and search features.
+- Delivered bot copies are tracked in `delivered_video_expiries`; the worker restores 28-minute warnings and 30-minute deletion deadlines after restart when the configured database is persistent.
+- Open episode requests can auto-close only when a newly indexed filename/caption contains an explicit season+episode tag and a conservative title match.
+- Configure `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN` on Render for persistent database state. Without persistent storage, restart survival cannot be guaranteed.
+- Source-group messages are never deleted by the delivered-video expiry worker.
+
+### Missing movie requests
+- Users: `/requestmovie Movie Name [Year]`
+- Admin: `/movierequests`
+- Admin close: `/closemovierequest REQUEST_ID`
+- Admin notifications require `ADMIN_ID` to be configured.
+- Matching indexed movie uploads may automatically close a request only on a high title-similarity match and no conflicting supplied year.
