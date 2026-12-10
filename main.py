@@ -4255,13 +4255,30 @@ async def grp_file_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     chat_id = msg.chat.id
     chat_type = getattr(msg.chat, "type", "unknown")
+    # Log media metadata before source filtering so Group 2 delivery failures
+    # can be distinguished from allow-list / parser / database failures.
+    document = getattr(msg, "document", None)
+    video = getattr(msg, "video", None)
+    if video or document:
+        print(
+            f"[MEDIA-UPDATE] chat={chat_id} title={getattr(msg.chat, 'title', '')!r} "
+            f"type={chat_type} msg={msg.message_id} has_video={bool(video)} "
+            f"has_document={bool(document)} mime={getattr(document, 'mime_type', None)!r} "
+            f"filename={getattr(document, 'file_name', None)!r}"
+        )
     if not _group_is_watched(chat_id):
         print(f"[INDEX-SKIP] source_not_watched chat={chat_id} type={chat_type} msg={msg.message_id}")
         return
     if not _is_indexable_video_message(msg):
+        if video or document:
+            print(
+                f"[INDEX-SKIP] unsupported_media chat={chat_id} msg={msg.message_id} "
+                f"mime={getattr(document, 'mime_type', None)!r} "
+                f"filename={getattr(document, 'file_name', None)!r}"
+            )
         return
 
-    attachment = getattr(msg, "video", None) or getattr(msg, "document", None)
+    attachment = video or document
     filename = getattr(attachment, "file_name", "") if attachment else ""
     caption = (getattr(msg, "caption", None) or filename or "").strip()
     print(
@@ -4271,6 +4288,22 @@ async def grp_file_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
     if not caption:
         print(f"[INDEX-SKIP] no_caption_or_filename chat={chat_id} msg={msg.message_id}")
+        # Tell the admin exactly why this media was not indexed. A title cannot
+        # be inferred safely from an opaque Telegram file_id.
+        if ADMIN_ID:
+            try:
+                await context.bot.send_message(
+                    chat_id=ADMIN_ID,
+                    text=(
+                        "⚠️ VIDEO RECEIVED BUT NOT INDEXED\n"
+                        f"Group: {getattr(msg.chat, 'title', '') or chat_id}\n"
+                        f"Group ID: {chat_id}\nMessage ID: {msg.message_id}\n"
+                        "Reason: no caption or document filename.\n"
+                        "Please add the movie/series title in the caption or filename."
+                    ),
+                )
+            except Exception as notify_error:
+                print(f"[INDEX-NOTIFY-FAILED] admin={ADMIN_ID} chat={chat_id} msg={msg.message_id}: {notify_error}")
         return
 
     try:
@@ -8338,7 +8371,7 @@ def _log_handler_time(name, started):
 # ── Movie search (last — catch-all) ──
 application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, movie))
 
-print("✅ CineBot v12.6.3 Group Index Hardened — Ready!")
+print("✅ CineBot v12.6.5 Group 2 Diagnostics — Ready!")
 print(f"   Groq AI: {'✅' if GROQ_API else '❌'}")
 print(f"   Groq SDK: {'✅' if _groq_sdk_client else '❌ (pip install groq)'}")
 print(f"   TMDB: {'✅' if TMDB_API else '⚠️ optional'}")

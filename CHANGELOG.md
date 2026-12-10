@@ -121,3 +121,10 @@
 - Added season-pack parsing for `S5` / `Season 5` names so `Panchayat S5` indexes under the canonical title `Panchayat` with season metadata.
 - Kept group indexes separated by `chat_id`; no existing rows are cleared, and no source messages are deleted, forwarded, copied or re-uploaded.
 - Offline syntax and parser tests passed. Live Group 2 delivery cannot be proven without the deployed bot's Telegram permissions and runtime logs.
+
+## v12.6.5 — Group 2 media diagnostics
+- Added explicit `[MEDIA-UPDATE]` logs before source filtering, including chat ID, media kind, MIME type and filename. This distinguishes Telegram update delivery from source filtering and parser/database failures.
+- Unsupported document media now emits a diagnostic log instead of silently returning.
+- If a valid video arrives without a caption or document filename, the admin receives a clear warning with group ID and message ID; the bot does not invent a misleading title.
+- Existing group index rows and original source messages are untouched.
+- Live Group 2 delivery still must be verified from the deployed Render logs and `/sourcecheck`; source code alone cannot prove Telegram is delivering updates.
