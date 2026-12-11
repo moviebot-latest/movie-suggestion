@@ -1,3 +1,10 @@
+## v12.8.2 — Reliability fixes
+
+- `/help` remains split into Telegram-safe chunks with per-chunk Markdown fallback.
+- Delivered-video warning and deletion now use independent retry schedules with exponential backoff; deletion records are removed only after successful deletion or Telegram confirms the message is already gone.
+- Repeated `/requestmovie` requests reuse the existing request; closed requests reopen, while already-open requests do not spam the admin with duplicate alerts.
+- Auto-index defaults to the configured source allow-list (`AUTO_INDEX_ALL_GROUPS=0`) so unrelated groups are not indexed accidentally. Existing Render environment variables must also be set to `0` to apply this restriction.
+
 # CineBot — v12 source indexing maintenance release
 
 ## v12.6.6 — Series index lookup fix

@@ -86,3 +86,9 @@ Python syntax compilation and ZIP integrity checks were run. Live Telegram butto
 - Newly indexed media store Telegram `file_unique_id`. Existing rows are migrated safely; their old unique IDs cannot be reconstructed retroactively.
 
 The audit never deletes videos or index rows. A matching title/episode is a review candidate, not proof that two files are byte-for-byte identical. Exact Telegram-file identity is reported only where `file_unique_id` is available.
+
+
+### v12.8.2 reliability notes
+- Recommended `AUTO_INDEX_ALL_GROUPS=0` restricts indexing to `GROUP_IDS` and sources explicitly added with `/addsource`. If this variable is already set to `1` in Render, change it to `0` manually.
+- Delivered-video warning and delete operations retry independently after transient Telegram/API failures.
+- Re-requesting a previously closed movie request reopens it; repeating an already-open request does not create another row or duplicate admin alert.

@@ -347,14 +347,13 @@ def _is_group_stopped(chat_id: int) -> bool:
 def _group_is_watched(chat_id: int) -> bool:
     """Check whether an incoming source chat may be indexed.
 
-    AUTO_INDEX_ALL_GROUPS=1 (default) enables indexing from every group/channel
-    where Telegram delivers a media post to this bot. Individual chats can still
-    be paused with /stopgroup. Set AUTO_INDEX_ALL_GROUPS=0 to use the explicit
-    GROUP_IDS + /addsource allow-list instead.
+    AUTO_INDEX_ALL_GROUPS=0 (default) restricts indexing to configured GROUP_IDS
+    and sources added with /addsource. Set it to 1 only if indexing every group
+    where the bot receives media is intentional.
     """
     if _is_group_stopped(chat_id):
         return False
-    if os.getenv("AUTO_INDEX_ALL_GROUPS", "1").strip().lower() in {"1", "true", "yes", "on"}:
+    if os.getenv("AUTO_INDEX_ALL_GROUPS", "0").strip().lower() in {"1", "true", "yes", "on"}:
         return True
     state = _load_group_state()
     dynamic_groups = state.get("groups", {})
@@ -567,14 +566,15 @@ def _schedule_video_expiry(bot, sent_message, chat_id: int):
 
 
 async def _video_expiry_worker(bot):
-    """Restore and process video expiry deadlines across process restarts."""
+    """Retry persisted warning/deletion work safely across restarts."""
     while True:
         try:
             now = time.time()
             due_warnings = await asyncio.to_thread(
                 _db_grp_fetch,
-                "SELECT chat_id,message_id FROM delivered_video_expiries WHERE warned=0 AND warning_at<=?",
-                (now,),
+                "SELECT chat_id,message_id FROM delivered_video_expiries "
+                "WHERE warned=0 AND warning_at<=? AND expires_at>? AND warning_next_retry_at<=?",
+                (now, now, now),
             )
             for row in due_warnings:
                 chat_id, message_id = int(row["chat_id"]), int(row["message_id"])
@@ -585,34 +585,66 @@ async def _video_expiry_worker(bot):
                     )
                     await asyncio.to_thread(
                         _db_grp_execute,
-                        "UPDATE delivered_video_expiries SET warned=1 WHERE chat_id=? AND message_id=?",
+                        "UPDATE delivered_video_expiries SET warned=1,last_error=NULL,warning_next_retry_at=0 "
+                        "WHERE chat_id=? AND message_id=?",
                         (chat_id, message_id),
                     )
                 except Exception as exc:
-                    print(f"[VIDEO-EXPIRY-WARNING-FAILED] chat={chat_id} message={message_id}: {exc}")
-                    # Mark warned to avoid spamming on every worker pass.
-                    await asyncio.to_thread(
-                        _db_grp_execute,
-                        "UPDATE delivered_video_expiries SET warned=1 WHERE chat_id=? AND message_id=?",
+                    attempts = await asyncio.to_thread(
+                        _db_grp_fetch,
+                        "SELECT warning_attempts FROM delivered_video_expiries WHERE chat_id=? AND message_id=?",
                         (chat_id, message_id),
                     )
+                    count = int(attempts[0]["warning_attempts"] if attempts else 0) + 1
+                    retry_at = time.time() + min(300 * (2 ** min(count - 1, 5)), 3600)
+                    await asyncio.to_thread(
+                        _db_grp_execute,
+                        "UPDATE delivered_video_expiries SET warning_attempts=?,warning_next_retry_at=?,last_error=? "
+                        "WHERE chat_id=? AND message_id=?",
+                        (count, retry_at, str(exc)[:500], chat_id, message_id),
+                    )
+                    print(f"[VIDEO-EXPIRY-WARNING-RETRY] chat={chat_id} message={message_id} attempt={count}: {exc}")
+
             due_deletes = await asyncio.to_thread(
                 _db_grp_fetch,
-                "SELECT chat_id,message_id FROM delivered_video_expiries WHERE expires_at<=?",
-                (now,),
+                "SELECT chat_id,message_id FROM delivered_video_expiries "
+                "WHERE expires_at<=? AND delete_next_retry_at<=?",
+                (now, now),
             )
             for row in due_deletes:
                 chat_id, message_id = int(row["chat_id"]), int(row["message_id"])
                 try:
                     await bot.delete_message(chat_id=chat_id, message_id=message_id)
-                except Exception as exc:
-                    print(f"[VIDEO-EXPIRY-DELETE-FAILED] chat={chat_id} message={message_id}: {exc}")
-                finally:
                     await asyncio.to_thread(
                         _db_grp_execute,
                         "DELETE FROM delivered_video_expiries WHERE chat_id=? AND message_id=?",
                         (chat_id, message_id),
                     )
+                except Exception as exc:
+                    # Telegram reports an already-deleted message as BadRequest;
+                    # that is a completed outcome, not a retryable failure.
+                    error_text = str(exc).lower()
+                    if "message to delete not found" in error_text or "message_id_invalid" in error_text:
+                        await asyncio.to_thread(
+                            _db_grp_execute,
+                            "DELETE FROM delivered_video_expiries WHERE chat_id=? AND message_id=?",
+                            (chat_id, message_id),
+                        )
+                        continue
+                    attempts = await asyncio.to_thread(
+                        _db_grp_fetch,
+                        "SELECT delete_attempts FROM delivered_video_expiries WHERE chat_id=? AND message_id=?",
+                        (chat_id, message_id),
+                    )
+                    count = int(attempts[0]["delete_attempts"] if attempts else 0) + 1
+                    retry_at = time.time() + min(300 * (2 ** min(count - 1, 5)), 21600)
+                    await asyncio.to_thread(
+                        _db_grp_execute,
+                        "UPDATE delivered_video_expiries SET delete_attempts=?,delete_next_retry_at=?,last_error=? "
+                        "WHERE chat_id=? AND message_id=?",
+                        (count, retry_at, str(exc)[:500], chat_id, message_id),
+                    )
+                    print(f"[VIDEO-EXPIRY-DELETE-RETRY] chat={chat_id} message={message_id} attempt={count}: {exc}")
         except Exception as exc:
             print(f"[VIDEO-EXPIRY-WORKER-ERROR] {exc}")
         await asyncio.sleep(20)
@@ -3811,6 +3843,11 @@ def _grp_init_db():
                 warning_at REAL NOT NULL,
                 expires_at REAL NOT NULL,
                 warned INTEGER NOT NULL DEFAULT 0,
+                warning_attempts INTEGER NOT NULL DEFAULT 0,
+                delete_attempts INTEGER NOT NULL DEFAULT 0,
+                warning_next_retry_at REAL NOT NULL DEFAULT 0,
+                delete_next_retry_at REAL NOT NULL DEFAULT 0,
+                last_error TEXT,
                 PRIMARY KEY(chat_id, message_id)
             );
             CREATE TABLE IF NOT EXISTS missing_episode_requests (
@@ -3853,6 +3890,17 @@ def _grp_init_db():
         except Exception as e:
             print(f"⚠️ group_files migration check failed: {e}")
         con.execute("CREATE INDEX IF NOT EXISTS idx_gf_episode ON group_files(episode)")
+        # Persisted expiry retry metadata; safe for existing SQLite/Turso databases.
+        expiry_cols = [row[1] for row in con.execute("PRAGMA table_info(delivered_video_expiries)").fetchall()]
+        for col_name, col_type in [
+            ("warning_attempts", "INTEGER NOT NULL DEFAULT 0"),
+            ("delete_attempts", "INTEGER NOT NULL DEFAULT 0"),
+            ("warning_next_retry_at", "REAL NOT NULL DEFAULT 0"),
+            ("delete_next_retry_at", "REAL NOT NULL DEFAULT 0"),
+            ("last_error", "TEXT"),
+        ]:
+            if col_name not in expiry_cols:
+                con.execute(f"ALTER TABLE delivered_video_expiries ADD COLUMN {col_name} {col_type}")
         con.execute("CREATE INDEX IF NOT EXISTS idx_gf_file_unique_id ON group_files(file_unique_id)")
         con.commit()
         con.close()
@@ -7859,12 +7907,35 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "🦁 *CineBot — Search • Discover • Enjoy*"
     )
 
-    try:
-        await update.message.reply_text(help_text, parse_mode="Markdown")
-    except Exception:
-        # Telegram may reject Markdown if a future command description contains
-        # an unescaped character. Retry as plain text so /help never silently fails.
-        await update.message.reply_text(help_text.replace("`", ""), parse_mode=None)
+    # Telegram limits a single message to 4096 characters. Keep a safety
+    # margin and split only at line boundaries so commands/descriptions stay intact.
+    max_chunk = 3800
+    chunks = []
+    current = ""
+    for line in help_text.splitlines():
+        candidate = line if not current else current + "\n" + line
+        if len(candidate) > max_chunk and current:
+            chunks.append(current)
+            current = line
+        else:
+            current = candidate
+    if current:
+        chunks.append(current)
+
+    # Send each part independently. If Telegram rejects Markdown in any part,
+    # retry that part as plain text; one bad part must not suppress the rest.
+    for index, chunk in enumerate(chunks, start=1):
+        try:
+            await update.message.reply_text(chunk, parse_mode="Markdown")
+        except Exception as markdown_error:
+            try:
+                await update.message.reply_text(chunk.replace("`", ""), parse_mode=None)
+            except Exception as send_error:
+                logger.exception(
+                    "Could not send /help part %s/%s: %s (Markdown error: %s)",
+                    index, len(chunks), send_error, markdown_error
+                )
+                raise
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -7953,7 +8024,7 @@ async def sourcecheck_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         stats = count_rows[0] if count_rows else {"cnt": 0, "last": None}
         state = _load_group_state()
         stopped = str(chat_id) in {str(x) for x in state.get("stopped", [])}
-        auto_all = os.getenv("AUTO_INDEX_ALL_GROUPS", "1").strip().lower() in {"1", "true", "yes", "on"}
+        auto_all = os.getenv("AUTO_INDEX_ALL_GROUPS", "0").strip().lower() in {"1", "true", "yes", "on"}
         watched = _group_is_watched(chat_id)
         chat_title = getattr(chat, "title", "") or getattr(chat, "username", "") or str(chat_id)
         last = datetime.fromtimestamp(stats["last"], tz=IST).strftime("%d-%m-%Y %I:%M %p") if stats.get("last") else "Never"
@@ -8807,14 +8878,29 @@ async def request_movie_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if score >= 0.92 and (not year or not row.get("year") or str(row.get("year")) == year):
             await msg.reply_text(f"✅ {title} already appears in the index. Search the movie title in the bot.")
             return
-    await asyncio.to_thread(_db_grp_execute,
-        "INSERT OR IGNORE INTO missing_movie_requests (requester_id,movie_title,year,status,created_at) VALUES (?,?,?,'open',?)",
-        (int(user.id), title, year, time.time()))
-    saved = await asyncio.to_thread(_db_grp_fetch,
+    existing = await asyncio.to_thread(_db_grp_fetch,
         "SELECT id,status FROM missing_movie_requests WHERE requester_id=? AND lower(movie_title)=lower(?) AND year=? ORDER BY id DESC LIMIT 1",
         (int(user.id), title, year))
+    notify_admin = True
+    if existing:
+        rid_existing = int(existing[0]["id"])
+        if existing[0]["status"] == "open":
+            notify_admin = False  # avoid repeated admin alerts for an already-open request
+        else:
+            await asyncio.to_thread(_db_grp_execute,
+                "UPDATE missing_movie_requests SET status='open',created_at=? WHERE id=?",
+                (time.time(), rid_existing))
+        saved = await asyncio.to_thread(_db_grp_fetch,
+            "SELECT id,status FROM missing_movie_requests WHERE id=?", (rid_existing,))
+    else:
+        await asyncio.to_thread(_db_grp_execute,
+            "INSERT INTO missing_movie_requests (requester_id,movie_title,year,status,created_at) VALUES (?,?,?,'open',?)",
+            (int(user.id), title, year, time.time()))
+        saved = await asyncio.to_thread(_db_grp_fetch,
+            "SELECT id,status FROM missing_movie_requests WHERE requester_id=? AND lower(movie_title)=lower(?) AND year=? ORDER BY id DESC LIMIT 1",
+            (int(user.id), title, year))
     rid = saved[0]["id"] if saved else "unknown"
-    if saved and saved[0]["status"] == "open" and ADMIN_ID:
+    if saved and saved[0]["status"] == "open" and ADMIN_ID and notify_admin:
         try:
             await context.bot.send_message(chat_id=ADMIN_ID,
                 text=f"🎬 *Missing movie request*\nRequest ID: `{rid}`\nMovie: {title}\nYear: {year or 'Not specified'}\nRequester: `{user.id}`\nStatus: OPEN\nClose: `/closemovierequest {rid}`",
