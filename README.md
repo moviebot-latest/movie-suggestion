@@ -63,3 +63,26 @@ The source passed offline syntax and parser checks. Live Telegram update deliver
 - Admin close: `/closemovierequest REQUEST_ID`
 - Admin notifications require `ADMIN_ID` to be configured.
 - Matching indexed movie uploads may automatically close a request only on a high title-similarity match and no conflicting supplied year.
+
+
+## CineBot v12 audit notes
+
+- Added `/duplicate <title> [S01E02]` for a focused indexed-file check.
+- `/duplicates` now audits repeated title/episode groups across the existing index and creates pending admin review records.
+- `/duplicatereview <review_key> <approved|rejected|reviewed|pending>` records an admin review decision. Review actions never delete source videos or index rows.
+- Quality/language variants are shown and preserved; repeated title/episode does not automatically mean an exact duplicate.
+- `/index_channel` and `/indexall` remain explicit about Telegram Bot API limits: bots cannot enumerate arbitrary old chat history. Old files must be reintroduced through an authorized import/forward workflow or another supported source; this build does not pretend to backfill unseen history.
+- The configured source IDs remain `-1004448937834` and `-1003922968690` unless overridden with `GROUP_IDS`.
+
+### Validation performed for this package
+
+Python syntax compilation and ZIP integrity checks were run. Live Telegram button callbacks, actual source-group permissions, database credentials, Render deployment, and real message delivery require testing with the deployed bot and cannot be verified offline.
+
+### v12.8 audit additions
+- `/duplicate Movie Name [S01E02]`: check one indexed title/episode.
+- `/duplicates`: read-only full duplicate-candidate scan with inline admin review buttons.
+- `/duplicatereview <key> <approved|rejected|reviewed|pending>`: command alternative to the buttons.
+- `/indexaudit`: read-only source-wise database integrity summary.
+- Newly indexed media store Telegram `file_unique_id`. Existing rows are migrated safely; their old unique IDs cannot be reconstructed retroactively.
+
+The audit never deletes videos or index rows. A matching title/episode is a review candidate, not proof that two files are byte-for-byte identical. Exact Telegram-file identity is reported only where `file_unique_id` is available.

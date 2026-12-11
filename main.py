@@ -2205,7 +2205,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     role = "👑 " if is_owner(user.id) else ("🛡️ " if user_is_admin else "")
     await update.message.reply_text(
         f"╔═══════════════════════╗\n"
-        f"║   🎬  *C I N E B O T*  v11  ║\n"
+        f"║   🎬  *C I N E B O T*  v12  ║\n"
         f"╚═══════════════════════╝\n\n"
         f"✨ *Welcome, {role}{user.first_name}!*\n\n"
         f"┌─────────────────────┐\n"
@@ -3790,6 +3790,7 @@ def _grp_init_db():
                 chat_id        INTEGER NOT NULL,
                 message_id     INTEGER NOT NULL,
                 file_id        TEXT,
+                file_unique_id TEXT,
                 file_name      TEXT,
                 clean_title    TEXT,
                 quality        TEXT,
@@ -3831,19 +3832,28 @@ def _grp_init_db():
                 created_at REAL NOT NULL,
                 UNIQUE(requester_id, movie_title, year)
             );
+            CREATE TABLE IF NOT EXISTS duplicate_reviews (
+                review_key TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                episode TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'pending',
+                reviewed_by INTEGER,
+                updated_at REAL NOT NULL
+            );
         """)
         # Migration: add newer columns if upgrading from an older DB
         try:
             cols = [row[1] for row in con.execute("PRAGMA table_info(group_files)").fetchall()]
             for col_name, col_type in [
                 ("file_type", "TEXT"), ("content_type", "TEXT"), ("ai_confidence", "REAL"),
-                ("episode", "TEXT"),
+                ("episode", "TEXT"), ("file_unique_id", "TEXT"),
             ]:
                 if col_name not in cols:
                     con.execute(f"ALTER TABLE group_files ADD COLUMN {col_name} {col_type}")
         except Exception as e:
             print(f"⚠️ group_files migration check failed: {e}")
         con.execute("CREATE INDEX IF NOT EXISTS idx_gf_episode ON group_files(episode)")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_gf_file_unique_id ON group_files(file_unique_id)")
         con.commit()
         con.close()
 
@@ -4049,14 +4059,15 @@ async def grp_index_message(message) -> bool:
         inserted = await asyncio.to_thread(
             _db_grp_execute,
             """INSERT OR IGNORE INTO group_files
-               (chat_id, message_id, file_id, file_name, clean_title,
+               (chat_id, message_id, file_id, file_unique_id, file_name, clean_title,
                 quality, language, year, size_mb, file_type,
                 content_type, ai_confidence, episode, indexed_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 message.chat.id,
                 message.message_id,
                 file_obj.file_id,
+                getattr(file_obj, "file_unique_id", None),
                 caption[:200],
                 clean_title,
                 parsed["quality"],
@@ -7530,22 +7541,150 @@ async def indexdashboard_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE)
         "_Refresh by running /indexdashboard again._", parse_mode="Markdown")
 
 
-async def duplicates_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Report exact title/episode duplicates across sources; never deletes."""
+def _duplicate_key(title: str, episode: str) -> str:
+    import hashlib
+    raw = (re.sub(r"\s+", " ", (title or "").strip().lower()) + "|" + (episode or "").strip().upper())
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+
+
+async def duplicate_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Check one supplied title/episode against indexed files."""
     if not is_admin(update.effective_user.id):
-        await update.message.reply_text("🔒 Admin only."); return
+        await update.effective_message.reply_text("🔒 Admin only."); return
+    if not context.args:
+        await update.effective_message.reply_text("Usage: /duplicate Movie Name [S01E02]\nExample: /duplicate Panchayat S05E04"); return
+    query = " ".join(context.args).strip()
+    parsed = _parse_caption(query)
+    episode = str(parsed.get("season_ep") or "").upper()
+    title = str(parsed.get("clean_title") or query).strip()
+    if not title:
+        title = query
     rows = await asyncio.to_thread(_db_grp_fetch,
-        "SELECT LOWER(TRIM(clean_title)) AS title, COALESCE(UPPER(episode), '') AS ep, COALESCE(UPPER(quality), 'N/A') AS quality, COALESCE(LOWER(language), 'n/a') AS language, COUNT(*) AS copies, GROUP_CONCAT(chat_id || ':' || message_id, ', ') AS locations FROM group_files GROUP BY LOWER(TRIM(clean_title)), COALESCE(UPPER(episode), ''), COALESCE(UPPER(quality), 'N/A'), COALESCE(LOWER(language), 'n/a') HAVING COUNT(*) > 1 ORDER BY copies DESC LIMIT 25", ())
+        "SELECT chat_id,message_id,clean_title,episode,quality,language,file_name,file_unique_id FROM group_files WHERE LOWER(clean_title) LIKE ? ORDER BY clean_title,episode,quality LIMIT 200", (f"%{title.lower()}%",))
+    if episode:
+        rows = [r for r in rows if str(r.get("episode") or "").upper() == episode]
     if not rows:
-        await update.message.reply_text("🧹 *Duplicate Detector*\n\nNo exact title/episode duplicates found.", parse_mode="Markdown"); return
-    lines = ["🧬 *DUPLICATE DETECTOR*", "_Read-only report — nothing is deleted._", ""]
-    for x in rows:
-        title = (x.get("title") or "Unknown").replace("`", "'")[:70]
-        ep = f" • {x['ep']}" if x.get("ep") else ""
-        variant = f" • {x.get('quality') or 'N/A'} / {x.get('language') or 'N/A'}"
-        lines.append(f"• *{title}*{ep}{variant} — `{x['copies']}` exact-variant copies")
-        lines.append(f"  `{(x.get('locations') or '')[:180]}`")
-    await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
+        await update.effective_message.reply_text(f"🔎 No indexed match found for: {query}\nThis does not prove the video is absent from Telegram history."); return
+    groups = collections.defaultdict(list)
+    for r in rows:
+        groups[(r.get("clean_title") or "Unknown", (r.get("episode") or "").upper())].append(r)
+    out = ["🔎 DUPLICATE CHECK", f"Query: {query}", ""]
+    for (t, ep), items in list(groups.items())[:12]:
+        ids = [str(x.get("file_unique_id")) for x in items if x.get("file_unique_id")]
+        exact_copies = len(ids) - len(set(ids)) if ids else 0
+        variants = sorted({f"{x.get('quality') or 'N/A'}/{x.get('language') or 'N/A'}" for x in items})
+        out.append(f"🎬 {t} {ep}".strip())
+        out.append(f"Files: {len(items)} | Telegram-identical copies: {exact_copies} | Variants: {len(variants)}")
+        for x in items[:10]:
+            out.append(f"• {x.get('quality') or 'N/A'} / {x.get('language') or 'N/A'} — {x['chat_id']}:{x['message_id']}")
+    await update.effective_message.reply_text("\n".join(out))
+
+
+async def _set_duplicate_review(query, key: str, status: str, user_id: int):
+    rows = await asyncio.to_thread(_db_grp_fetch, "SELECT review_key FROM duplicate_reviews WHERE review_key=?", (key,))
+    if not rows:
+        return False
+    await asyncio.to_thread(_db_grp_execute,
+        "UPDATE duplicate_reviews SET status=?, reviewed_by=?, updated_at=? WHERE review_key=?",
+        (status, int(user_id), time.time(), key))
+    return True
+
+
+async def duplicate_review_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not query:
+        return
+    if not is_admin(query.from_user.id):
+        await query.answer("Admin only", show_alert=True); return
+    parts = (query.data or "").split("|")
+    if len(parts) != 3 or parts[0] != "duprev" or parts[1] not in {"approved", "rejected", "reviewed", "pending"}:
+        await query.answer("Invalid review action", show_alert=True); return
+    status, key = parts[1], parts[2]
+    ok = await _set_duplicate_review(query, key, status, query.from_user.id)
+    if not ok:
+        await query.answer("Review key not found", show_alert=True); return
+    await query.answer(f"Marked {status}")
+    try:
+        await query.edit_message_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+
+
+async def duplicates_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Full duplicate audit using Telegram file_unique_id when available.
+
+    Different quality/language variants are displayed and never deleted.
+    """
+    if not is_admin(update.effective_user.id):
+        await update.effective_message.reply_text("🔒 Admin only."); return
+    rows = await asyncio.to_thread(_db_grp_fetch,
+        "SELECT LOWER(TRIM(clean_title)) AS title_key, COALESCE(UPPER(episode),'') AS ep_key, COUNT(*) AS files, COUNT(DISTINCT COALESCE(UPPER(quality),'N/A') || '|' || COALESCE(LOWER(language),'n/a')) AS variants, COUNT(DISTINCT NULLIF(file_unique_id,'')) AS unique_files, COUNT(file_unique_id) AS known_file_ids, GROUP_CONCAT(chat_id || ':' || message_id, ', ') AS locations, MIN(clean_title) AS title FROM group_files WHERE TRIM(COALESCE(clean_title,''))<>'' GROUP BY LOWER(TRIM(clean_title)), COALESCE(UPPER(episode),'') HAVING COUNT(*)>1 ORDER BY files DESC LIMIT 40", ())
+    if not rows:
+        await update.effective_message.reply_text("🧹 Full duplicate audit complete. No repeated title/episode groups found."); return
+    await update.effective_message.reply_text(
+        "🧬 CINEBOT DUPLICATE AUDIT\nRead-only scan: no video or index row is deleted.\n"
+        "Different quality/language variants are preserved. Telegram file_unique_id is used where available.")
+    for r in rows:
+        title = r.get('title') or r.get('title_key') or 'Unknown'
+        ep = r.get('ep_key') or ''
+        key = _duplicate_key(title, ep)
+        await asyncio.to_thread(_db_grp_execute,
+            "INSERT OR IGNORE INTO duplicate_reviews(review_key,title,episode,status,updated_at) VALUES(?,?,?,'pending',?)",
+            (key, title, ep, time.time()))
+        state = await asyncio.to_thread(_db_grp_fetch, "SELECT status FROM duplicate_reviews WHERE review_key=?", (key,))
+        status = state[0]['status'].upper() if state else 'PENDING'
+        files = int(r.get('files') or 0)
+        unique_files = int(r.get('unique_files') or 0)
+        known_file_ids = int(r.get('known_file_ids') or 0)
+        exact_same_file_copies = max(0, files - unique_files) if known_file_ids == files else None
+        variants = int(r.get('variants') or 0)
+        exact_label = str(exact_same_file_copies) if exact_same_file_copies is not None else 'unknown (legacy rows)'
+        body = (f"🎬 {title} [{ep or 'Movie'}]\nFiles: {files} | Distinct Telegram files: {unique_files if known_file_ids == files else 'partially known'}\n"
+                f"Quality/language variants: {variants} | Repeated identical file IDs: {exact_label}\n"
+                f"Review: {status} | Key: {key}\nLocations: {str(r.get('locations') or '')[:500]}\n\n"
+                "Review only changes the audit status; it never deletes files.")
+        keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton("✅ Approve", callback_data=f"duprev|approved|{key}"),
+             InlineKeyboardButton("❌ Reject", callback_data=f"duprev|rejected|{key}")],
+            [InlineKeyboardButton("👀 Reviewed", callback_data=f"duprev|reviewed|{key}"),
+             InlineKeyboardButton("↩ Pending", callback_data=f"duprev|pending|{key}")],
+        ])
+        await update.effective_message.reply_text(body, reply_markup=keyboard)
+
+
+async def duplicatereview_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        await update.effective_message.reply_text("🔒 Admin only."); return
+    if len(context.args) < 2 or context.args[-1].lower() not in {"approved", "rejected", "reviewed", "pending"}:
+        await update.effective_message.reply_text("Usage: /duplicatereview <review_key> <approved|rejected|reviewed|pending>"); return
+    key, status = context.args[0], context.args[1].lower()
+    ok = await _set_duplicate_review(None, key, status, update.effective_user.id)
+    if not ok:
+        await update.effective_message.reply_text("Review key not found. Run /duplicates and copy the key."); return
+    await update.effective_message.reply_text(f"✅ Duplicate review updated: {status}. No videos or index rows were deleted.")
+
+
+async def indexaudit_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Read-only integrity report grouped by each configured source."""
+    if not is_admin(update.effective_user.id):
+        await update.effective_message.reply_text("🔒 Admin only."); return
+    state = _load_group_state()
+    removed = {str(x) for x in state.get("removed_env", [])}
+    ids = list(dict.fromkeys([int(x) for x in WATCHED_GROUP_IDS if str(x) not in removed] +
+                             [int(x) for x in state.get("groups", {}) if str(x).lstrip('-').isdigit()]))
+    lines = ["🧪 INDEX DATABASE AUDIT", "Read-only: no records are modified or deleted."]
+    for sid in ids:
+        stats = await asyncio.to_thread(_db_grp_fetch,
+            "SELECT COUNT(*) AS total, COUNT(DISTINCT file_unique_id) AS unique_files, SUM(CASE WHEN COALESCE(clean_title,'')='' THEN 1 ELSE 0 END) AS blank_titles, SUM(CASE WHEN COALESCE(file_id,'')='' THEN 1 ELSE 0 END) AS missing_file_ids, MAX(indexed_at) AS last_indexed FROM group_files WHERE chat_id=?", (sid,))
+        r = stats[0] if stats else {}
+        lines.append(f"\nSource {sid}: {int(r.get('total') or 0)} records | {int(r.get('unique_files') or 0)} unique Telegram file IDs")
+        lines.append(f"Blank titles: {int(r.get('blank_titles') or 0)} | Missing file IDs: {int(r.get('missing_file_ids') or 0)}")
+        if r.get('last_indexed'):
+            lines.append("Last indexed: " + datetime.fromtimestamp(float(r['last_indexed']), IST).strftime('%d-%m-%Y %I:%M %p IST'))
+    total = await asyncio.to_thread(_db_grp_fetch, "SELECT COUNT(*) AS n FROM group_files", ())
+    lines.append(f"\nTotal indexed rows: {int(total[0]['n']) if total else 0}")
+    lines.append("\nNote: Telegram Bot API cannot enumerate arbitrary old group history. This audit checks only records already stored in the database.")
+    await update.effective_message.reply_text("\n".join(lines))
 
 
 async def sourcehealth_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -7671,7 +7810,10 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "🗂 /indexdashboard — Live index + queue dashboard\n"
         "📚 /indexall — historical backfill unavailable (no-forward mode)\n"
         "⚙️ /indexqueue — show current in-process queue counters\n"
-        "🧬 /duplicates — Duplicate title/episode report (read-only)\n"
+        "🔎 /duplicate <title> — Check one movie/episode\n"
+        "🧬 /duplicates — Full indexed duplicate audit + review buttons\n"
+        "🛡️ /duplicatereview <key> <approved|rejected|reviewed> — Admin review\n"
+        "🧪 /indexaudit — Read-only per-source database health report\n"
         "🩺 /sourcehealth — Check source access/health\n"
         "🧩 /missingepisodes <series> — Possible indexed episode gaps\n"
         "🤖 /insights     — AI-generated usage insights\n"
@@ -7697,12 +7839,15 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "`/cleargroup <group_id>` — us group ka index clear\n"
         "`/deleteindex <group_id> <message_id>` — sirf ek video/index delete\n"
         "`/indexchannel` — historical indexing unavailable (no-forward mode)\n"
-        "`/index_channel` — historical indexing unavailable (no-forward mode)\n"
+        "`/index_channel` — Telegram Bot API history limitation; imports are not automatic\n"
         "`/scanfile` — disabled (new uploads auto-index)\n"
         "`/grptitles` — group titles list\n"
         "`/grpstats` — group/index stats\n"
         "`/indexdashboard` — live index dashboard + queue\n"
-        "`/duplicates` — duplicate upload report\n"
+        "`/duplicate <title>` — single title/episode duplicate check\n"
+        "`/duplicates` — full duplicate audit + inline review buttons\n"
+        "`/duplicatereview <key> <status>` — admin review\n"
+        "`/indexaudit` — read-only source-wise database audit\n"
         "`/sourcehealth` — source connection check\n"
         "`/missingepisodes Series Name` — possible episode gaps\n"
         "`/clrindex` — legacy index clear command\n\n"
@@ -7711,7 +7856,7 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "📝 Full Review • 🎭 Mood Match\n"
         "🌟 Cast Analysis • ❓ Trivia Quiz\n"
         "🔥 Full AI Package\n\n"
-        "🦁 *Brave Browser = No Ads!*"
+        "🦁 *CineBot — Search • Discover • Enjoy*"
     )
 
     try:
@@ -8399,7 +8544,11 @@ application.add_handler(CommandHandler("help",         help_cmd))
 application.add_handler(CommandHandler("indexdashboard", indexdashboard_cmd))
 application.add_handler(CommandHandler("indexall", indexall_cmd))
 application.add_handler(CommandHandler(["indexqueue", "queue"], indexqueue_cmd))
+application.add_handler(CommandHandler("duplicate", duplicate_cmd))
 application.add_handler(CommandHandler("duplicates", duplicates_cmd))
+application.add_handler(CommandHandler("duplicatereview", duplicatereview_cmd))
+application.add_handler(CommandHandler("indexaudit", indexaudit_cmd))
+application.add_handler(CallbackQueryHandler(duplicate_review_callback, pattern=r"^duprev\|"))
 application.add_handler(CommandHandler("sourcehealth", sourcehealth_cmd))
 application.add_handler(CommandHandler("missingepisodes", missingepisodes_cmd))
 application.add_handler(CommandHandler("trending",     trending_cmd))

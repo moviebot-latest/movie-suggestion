@@ -161,3 +161,19 @@
 - Newly indexed movie records can auto-close matching open requests only when normalized title similarity is at least 0.92 and the supplied year does not conflict.
 - Added movie request commands to `/help`.
 - Existing episode request workflow remains available.
+
+
+## v12 Advanced — 2026-12-11
+- Added focused `/duplicate` command and full `/duplicates` audit.
+- Added persistent admin duplicate review states via `/duplicatereview`.
+- Duplicate reports distinguish repeated title/episode groups from distinct quality/language variants; no automatic source deletion.
+- Updated `/start` version label and `/help` duplicate/index guidance; removed unrelated browser promotion.
+- Clarified that Telegram Bot API cannot fetch arbitrary historical chat messages; historical backfill is not falsely reported as supported.
+
+## v12.8 — Duplicate identity audit and source database diagnostics
+- Persist Telegram `file_unique_id` for newly indexed videos; add a safe schema migration for existing databases.
+- `/duplicate` now uses the common filename parser for season/episode forms, including long serial episode numbers.
+- `/duplicates` reports candidate title/episode groups, known identical Telegram file IDs, and quality/language variants without deleting anything.
+- Added inline admin review actions (approve/reject/reviewed/pending) and retained `/duplicatereview` command compatibility.
+- Added read-only `/indexaudit` per-source health report.
+- Existing historical records without `file_unique_id` are explicitly marked unknown rather than falsely classified as exact copies.
