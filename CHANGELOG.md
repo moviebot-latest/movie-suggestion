@@ -1,3 +1,8 @@
+## v12.9.1 – Duplicate video preview
+- Added an admin-only 🎬 Preview Videos button to each duplicate candidate.
+- Clicking it copies up to 10 indexed source messages to the admin chat with source group/message IDs and quality/language metadata, enabling manual comparison before marking Reviewed.
+- Preview is non-destructive; source messages and index rows are not changed. Copy failures are reported individually.
+
 ## v12.8.2 — Reliability fixes
 
 - `/help` remains split into Telegram-safe chunks with per-chunk Markdown fallback.
@@ -184,3 +189,11 @@
 - Added inline admin review actions (approve/reject/reviewed/pending) and retained `/duplicatereview` command compatibility.
 - Added read-only `/indexaudit` per-source health report.
 - Existing historical records without `file_unique_id` are explicitly marked unknown rather than falsely classified as exact copies.
+
+
+## v12.9 Advanced – Reliability and review UX
+- Persisted short-lived bot-message deletion deadlines; pending deletions resume after restart when Turso persistence is configured.
+- NEW VIDEO FOUND admin notices show a 60-second auto-delete notice and are scheduled for deletion.
+- Delivered videos now warn at 29 minutes (one minute before expiry), with warning retries and reply-to-video context; deletion remains scheduled at 30 minutes with retry.
+- Duplicate audit now displays 10 candidates per page with Previous/Next navigation and retains Approve/Reject/Reviewed/Pending actions.
+- Existing server settings continue using the persistent JSON store; configure TURSO_DATABASE_URL and TURSO_AUTH_TOKEN to retain them across Render restarts/redeploys.

@@ -92,3 +92,14 @@ The audit never deletes videos or index rows. A matching title/episode is a revi
 - Recommended `AUTO_INDEX_ALL_GROUPS=0` restricts indexing to `GROUP_IDS` and sources explicitly added with `/addsource`. If this variable is already set to `1` in Render, change it to `0` manually.
 - Delivered-video warning and delete operations retry independently after transient Telegram/API failures.
 - Re-requesting a previously closed movie request reopens it; repeating an already-open request does not create another row or duplicate admin alert.
+
+
+## v12.9 reliability notes
+- Delivered bot copies expire 30 minutes after sending. A warning is sent at minute 29 and deletion retries continue after transient Telegram errors. Original source-group messages are not targeted.
+- Bot messages scheduled through the existing `auto_delete` helper are stored in the index database and resumed by the expiry worker after restart.
+- Duplicate audit (`/duplicates`) shows 10 candidates per page with Previous/Next buttons. Review actions update audit status only and never delete source videos.
+- To retain server links, settings, and expiry schedules across Render restarts/redeploys, configure both `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN`. Without Turso, local Render disk persistence is not guaranteed.
+
+
+### Duplicate video preview (v12.9.1)
+Each duplicate audit candidate includes an admin-only **🎬 Preview Videos** button. It copies up to 10 matching source messages to the admin chat so the admin can compare the actual video files before selecting Reviewed/Approve/Reject. The bot must still have access to each source group/message; inaccessible messages are reported and are not deleted or modified.

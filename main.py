@@ -536,12 +536,49 @@ def is_maintenance(): return load_json("maintenance", {"active": False}).get("ac
 #                  AUTO DELETE HELPER
 # ═══════════════════════════════════════════════════════════════════
 async def auto_delete(msg, delay=60, user_data=None, key=None):
-    """Delete a non-persistent bot message after its requested lifetime."""
+    """Persist a bot-message expiry so it survives process restarts."""
+    try:
+        chat_id = getattr(getattr(msg, "chat", None), "id", None)
+        message_id = getattr(msg, "message_id", None)
+        if chat_id is not None and message_id is not None:
+            _db_grp_execute(
+                "INSERT OR REPLACE INTO transient_message_expiries(chat_id,message_id,expires_at,created_at) VALUES(?,?,?,?)",
+                (int(chat_id), int(message_id), time.time() + max(1, int(delay)), time.time()),
+            )
+            return
+    except Exception as exc:
+        print(f"[AUTO-DELETE-PERSIST-FAILED] {exc}")
+    # Fallback for message-like objects that cannot be persisted.
     await asyncio.sleep(delay)
     try: await msg.delete()
     except Exception: pass
     if user_data is not None and key is not None:
         user_data.pop(key, None)
+
+
+async def _transient_message_expiry_worker(bot):
+    """Delete scheduled bot messages after restart-safe deadlines."""
+    while True:
+        try:
+            due = await asyncio.to_thread(
+                _db_grp_fetch,
+                "SELECT chat_id,message_id FROM transient_message_expiries WHERE expires_at<=? ORDER BY expires_at LIMIT 100",
+                (time.time(),),
+            )
+            for row in due:
+                chat_id, message_id = int(row["chat_id"]), int(row["message_id"])
+                try:
+                    await bot.delete_message(chat_id=chat_id, message_id=message_id)
+                except Exception as exc:
+                    msg = str(exc).lower()
+                    if not any(x in msg for x in ("message to delete not found", "message_id_invalid", "message can't be deleted", "message can not be deleted")):
+                        print(f"[AUTO-DELETE-RETRY] chat={chat_id} msg={message_id}: {exc}")
+                        continue
+                await asyncio.to_thread(_db_grp_execute,
+                    "DELETE FROM transient_message_expiries WHERE chat_id=? AND message_id=?", (chat_id, message_id))
+        except Exception as exc:
+            print(f"[AUTO-DELETE-WORKER-ERROR] {exc}")
+        await asyncio.sleep(5)
 
 
 async def _expire_delivered_video(bot, chat_id: int, message_id: int):
@@ -559,7 +596,7 @@ def _schedule_video_expiry(bot, sent_message, chat_id: int):
         _db_grp_execute(
             "INSERT OR REPLACE INTO delivered_video_expiries "
             "(chat_id, message_id, warning_at, expires_at, warned) VALUES (?,?,?,?,0)",
-            (int(chat_id), int(sent_message.message_id), now + 28 * 60, now + 30 * 60),
+            (int(chat_id), int(sent_message.message_id), now + 29 * 60, now + 30 * 60),
         )
     except Exception as exc:
         print(f"[VIDEO-EXPIRY-PERSIST-FAILED] chat={chat_id} message={sent_message.message_id}: {exc}")
@@ -579,10 +616,13 @@ async def _video_expiry_worker(bot):
             for row in due_warnings:
                 chat_id, message_id = int(row["chat_id"]), int(row["message_id"])
                 try:
-                    await bot.send_message(
+                    warning_msg = await bot.send_message(
                         chat_id=chat_id,
-                        text="⚠️ This video will be deleted in 2 minutes. Please save it if you want to keep it.",
+                        text="⚠️ This video will be deleted in 1 minute. Please save it if you want to keep it. ⌛⏳",
+                        reply_to_message_id=message_id,
+                        allow_sending_without_reply=True,
                     )
+                    asyncio.create_task(auto_delete(warning_msg, 60))
                     await asyncio.to_thread(
                         _db_grp_execute,
                         "UPDATE delivered_video_expiries SET warned=1,last_error=NULL,warning_next_retry_at=0 "
@@ -596,7 +636,7 @@ async def _video_expiry_worker(bot):
                         (chat_id, message_id),
                     )
                     count = int(attempts[0]["warning_attempts"] if attempts else 0) + 1
-                    retry_at = time.time() + min(300 * (2 ** min(count - 1, 5)), 3600)
+                    retry_at = time.time() + min(10 * (2 ** min(count - 1, 2)), 30)
                     await asyncio.to_thread(
                         _db_grp_execute,
                         "UPDATE delivered_video_expiries SET warning_attempts=?,warning_next_retry_at=?,last_error=? "
@@ -3837,6 +3877,14 @@ def _grp_init_db():
             );
             CREATE INDEX IF NOT EXISTS idx_gf_title ON group_files(clean_title);
             CREATE INDEX IF NOT EXISTS idx_gf_chat  ON group_files(chat_id);
+            CREATE TABLE IF NOT EXISTS transient_message_expiries (
+                chat_id INTEGER NOT NULL,
+                message_id INTEGER NOT NULL,
+                expires_at REAL NOT NULL,
+                created_at REAL NOT NULL,
+                PRIMARY KEY(chat_id, message_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_transient_expiry ON transient_message_expiries(expires_at);
             CREATE TABLE IF NOT EXISTS delivered_video_expiries (
                 chat_id INTEGER NOT NULL,
                 message_id INTEGER NOT NULL,
@@ -4600,11 +4648,13 @@ async def grp_file_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"Episode: {details.get('episode') or 'N/A'}\n"
             f"Quality: {details.get('quality') or 'N/A'} | Language: {details.get('language') or 'N/A'}\n"
             f"Type: {details.get('content_type') or 'unknown'}\n"
-            f"Indexed: {now_ist().strftime('%d-%m-%Y %I:%M:%S %p')} IST"
+            f"Indexed: {now_ist().strftime('%d-%m-%Y %I:%M:%S %p')} IST\n"
+            "⌛⏳ Auto-delete in 60 seconds"
         )
         if ADMIN_ID:
             try:
-                await context.bot.send_message(chat_id=ADMIN_ID, text=admin_text)
+                notice = await context.bot.send_message(chat_id=ADMIN_ID, text=admin_text)
+                asyncio.create_task(auto_delete(notice, 60))
             except Exception as notify_error:
                 print(f"[INDEX-NOTIFY-FAILED] admin={ADMIN_ID} chat={chat_id} msg={msg.message_id}: {notify_error}")
         print(f"[INDEX-SUCCESS] chat={chat_id} msg={msg.message_id} title={details.get('clean_title')!r}")
@@ -6515,12 +6565,14 @@ async def _upcom_send_card(chat_id: int, m: dict, context):
         [InlineKeyboardButton("📌 Add to My Upcoming", callback_data=f"upcom_add_{m['id']}")],
     ])
     try:
-        await context.bot.send_photo(chat_id, photo=m["poster"],
+        poster_msg = await context.bot.send_photo(chat_id, photo=m["poster"],
                                      caption=caption, parse_mode="Markdown",
                                      reply_markup=keyboard)
+        asyncio.create_task(auto_delete(poster_msg, 60))
     except Exception:
-        await context.bot.send_message(chat_id, text=caption,
+        fallback_msg = await context.bot.send_message(chat_id, text=caption,
                                        parse_mode="Markdown", reply_markup=keyboard)
+        asyncio.create_task(auto_delete(fallback_msg, 60))
 
 async def upcoming_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if is_maintenance() and not is_admin(update.effective_user.id):
@@ -7638,6 +7690,73 @@ async def _set_duplicate_review(query, key: str, status: str, user_id: int):
     return True
 
 
+async def duplicate_preview_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Send source copies of a duplicate candidate to the reviewing admin."""
+    query = update.callback_query
+    if not query:
+        return
+    if not is_admin(query.from_user.id):
+        await query.answer("Admin only", show_alert=True)
+        return
+    parts = (query.data or "").split("|", 1)
+    if len(parts) != 2 or not parts[1]:
+        await query.answer("Invalid preview key", show_alert=True)
+        return
+    key = parts[1]
+    review_rows = await asyncio.to_thread(
+        _db_grp_fetch,
+        "SELECT title, episode FROM duplicate_reviews WHERE review_key=?",
+        (key,),
+    )
+    if not review_rows:
+        await query.answer("Review key not found", show_alert=True)
+        return
+    title = review_rows[0].get("title") or ""
+    episode = review_rows[0].get("episode") or ""
+    rows = await asyncio.to_thread(
+        _db_grp_fetch,
+        """SELECT chat_id, message_id, file_name, quality, language, size_mb
+           FROM group_files
+           WHERE LOWER(TRIM(COALESCE(clean_title,'')))=LOWER(TRIM(?))
+             AND UPPER(COALESCE(episode,''))=UPPER(?)
+           ORDER BY chat_id, message_id LIMIT 10""",
+        (title, episode),
+    )
+    if not rows:
+        await query.answer("No source videos found", show_alert=True)
+        return
+    await query.answer(f"Sending {len(rows)} source previews…")
+    destination = query.message.chat_id if query.message else query.from_user.id
+    await context.bot.send_message(
+        chat_id=destination,
+        text=(f"🎬 DUPLICATE REVIEW PREVIEW\\n{title} [{episode or 'Movie'}]\\n"
+              f"Found {len(rows)} indexed source message(s). Compare the videos below. "
+              "Preview copies do not delete or modify source files."),
+    )
+    sent = 0
+    failed = []
+    for item in rows:
+        try:
+            caption = (f"📁 Source: {item['chat_id']}:{item['message_id']}\\n"
+                       f"🎞️ {item.get('file_name') or title}\\n"
+                       f"Quality: {item.get('quality') or 'N/A'} | "
+                       f"Language: {item.get('language') or 'N/A'}")
+            await context.bot.copy_message(
+                chat_id=destination,
+                from_chat_id=int(item["chat_id"]),
+                message_id=int(item["message_id"]),
+                caption=caption[:1024],
+            )
+            sent += 1
+        except Exception as exc:
+            failed.append(f"{item['chat_id']}:{item['message_id']} ({type(exc).__name__})")
+    summary = f"✅ Preview sent: {sent}/{len(rows)}"
+    if failed:
+        summary += "\\n⚠️ Could not copy: " + ", ".join(failed[:5])
+        summary += "\\nCheck that the bot can access the source groups and messages."
+    await context.bot.send_message(chat_id=destination, text=summary)
+
+
 async def duplicate_review_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     if not query:
@@ -7658,20 +7777,25 @@ async def duplicate_review_callback(update: Update, context: ContextTypes.DEFAUL
         pass
 
 
-async def duplicates_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Full duplicate audit using Telegram file_unique_id when available.
+async def _duplicate_page_rows(offset: int, limit: int = 10):
+    return await asyncio.to_thread(_db_grp_fetch,
+        "SELECT LOWER(TRIM(clean_title)) AS title_key, COALESCE(UPPER(episode),'') AS ep_key, COUNT(*) AS files, COUNT(DISTINCT COALESCE(UPPER(quality),'N/A') || '|' || COALESCE(LOWER(language),'n/a')) AS variants, COUNT(DISTINCT NULLIF(file_unique_id,'')) AS unique_files, COUNT(file_unique_id) AS known_file_ids, GROUP_CONCAT(chat_id || ':' || message_id, ', ') AS locations, MIN(clean_title) AS title FROM group_files WHERE TRIM(COALESCE(clean_title,''))<>'' GROUP BY LOWER(TRIM(clean_title)), COALESCE(UPPER(episode),'') HAVING COUNT(*)>1 ORDER BY files DESC, title_key, ep_key LIMIT ? OFFSET ?", (limit, offset))
 
-    Different quality/language variants are displayed and never deleted.
-    """
-    if not is_admin(update.effective_user.id):
-        await update.effective_message.reply_text("🔒 Admin only."); return
-    rows = await asyncio.to_thread(_db_grp_fetch,
-        "SELECT LOWER(TRIM(clean_title)) AS title_key, COALESCE(UPPER(episode),'') AS ep_key, COUNT(*) AS files, COUNT(DISTINCT COALESCE(UPPER(quality),'N/A') || '|' || COALESCE(LOWER(language),'n/a')) AS variants, COUNT(DISTINCT NULLIF(file_unique_id,'')) AS unique_files, COUNT(file_unique_id) AS known_file_ids, GROUP_CONCAT(chat_id || ':' || message_id, ', ') AS locations, MIN(clean_title) AS title FROM group_files WHERE TRIM(COALESCE(clean_title,''))<>'' GROUP BY LOWER(TRIM(clean_title)), COALESCE(UPPER(episode),'') HAVING COUNT(*)>1 ORDER BY files DESC LIMIT 40", ())
-    if not rows:
-        await update.effective_message.reply_text("🧹 Full duplicate audit complete. No repeated title/episode groups found."); return
-    await update.effective_message.reply_text(
-        "🧬 CINEBOT DUPLICATE AUDIT\nRead-only scan: no video or index row is deleted.\n"
-        "Different quality/language variants are preserved. Telegram file_unique_id is used where available.")
+
+async def _render_duplicate_page(message, offset: int = 0):
+    page_size = 10
+    rows = await _duplicate_page_rows(offset, page_size)
+    total_rows = await asyncio.to_thread(_db_grp_fetch,
+        "SELECT COUNT(*) AS total FROM (SELECT 1 FROM group_files WHERE TRIM(COALESCE(clean_title,''))<>'' GROUP BY LOWER(TRIM(clean_title)), COALESCE(UPPER(episode),'') HAVING COUNT(*)>1)", ())
+    total = int(total_rows[0]["total"] if total_rows else 0)
+    if not total:
+        await message.reply_text("🧹 Full duplicate audit complete. No repeated title/episode groups found.")
+        return
+    page = offset // page_size + 1
+    pages = (total + page_size - 1) // page_size
+    await message.reply_text(
+        f"🧬 CINEBOT DUPLICATE AUDIT\n📄 Page {page}/{pages} · Showing {offset+1}-{min(offset+len(rows), total)} of {total}\n"
+        "Read-only scan: no video or index row is deleted. Quality/language variants are preserved.")
     for r in rows:
         title = r.get('title') or r.get('title_key') or 'Unknown'
         ep = r.get('ep_key') or ''
@@ -7690,14 +7814,47 @@ async def duplicates_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         body = (f"🎬 {title} [{ep or 'Movie'}]\nFiles: {files} | Distinct Telegram files: {unique_files if known_file_ids == files else 'partially known'}\n"
                 f"Quality/language variants: {variants} | Repeated identical file IDs: {exact_label}\n"
                 f"Review: {status} | Key: {key}\nLocations: {str(r.get('locations') or '')[:500]}\n\n"
-                "Review only changes the audit status; it never deletes files.")
+                "🎬 Preview Videos sends source copies to the admin for manual comparison. "
+                "Review status changes never delete files.")
         keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🎬 Preview Videos", callback_data=f"duppreview|{key}")],
             [InlineKeyboardButton("✅ Approve", callback_data=f"duprev|approved|{key}"),
              InlineKeyboardButton("❌ Reject", callback_data=f"duprev|rejected|{key}")],
             [InlineKeyboardButton("👀 Reviewed", callback_data=f"duprev|reviewed|{key}"),
              InlineKeyboardButton("↩ Pending", callback_data=f"duprev|pending|{key}")],
         ])
-        await update.effective_message.reply_text(body, reply_markup=keyboard)
+        await message.reply_text(body, reply_markup=keyboard)
+    nav = []
+    if offset > 0:
+        nav.append(InlineKeyboardButton("⬅️ Previous 10", callback_data=f"duppage|{max(0, offset-page_size)}"))
+    if offset + page_size < total:
+        nav.append(InlineKeyboardButton("Next 10 ➡️", callback_data=f"duppage|{offset+page_size}"))
+    if nav:
+        await message.reply_text(f"📚 Duplicate review · Page {page}/{pages}", reply_markup=InlineKeyboardMarkup([nav]))
+
+
+async def duplicates_page_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not query:
+        return
+    if not is_admin(query.from_user.id):
+        await query.answer("Admin only", show_alert=True)
+        return
+    try:
+        offset = max(0, int((query.data or "").split("|", 1)[1]))
+    except Exception:
+        await query.answer("Invalid page", show_alert=True)
+        return
+    await query.answer("Loading next results…")
+    await _render_duplicate_page(query.message, offset)
+
+
+async def duplicates_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Full duplicate audit in pages of ten; review actions never delete files."""
+    if not is_admin(update.effective_user.id):
+        await update.effective_message.reply_text("🔒 Admin only.")
+        return
+    await _render_duplicate_page(update.effective_message, 0)
 
 
 async def duplicatereview_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -7988,6 +8145,7 @@ async def post_init(application):
 
     # Persistent delivered-video expiry worker (survives process restarts when DB is persistent).
     asyncio.create_task(_video_expiry_worker(application.bot))
+    asyncio.create_task(_transient_message_expiry_worker(application.bot))
 
     # Auto server checker (uses healer internally)
     asyncio.create_task(auto_server_checker(application.bot, ADMIN_ID))
@@ -8619,7 +8777,9 @@ application.add_handler(CommandHandler("duplicate", duplicate_cmd))
 application.add_handler(CommandHandler("duplicates", duplicates_cmd))
 application.add_handler(CommandHandler("duplicatereview", duplicatereview_cmd))
 application.add_handler(CommandHandler("indexaudit", indexaudit_cmd))
+application.add_handler(CallbackQueryHandler(duplicate_preview_callback, pattern=r"^duppreview\|"))
 application.add_handler(CallbackQueryHandler(duplicate_review_callback, pattern=r"^duprev\|"))
+application.add_handler(CallbackQueryHandler(duplicates_page_callback, pattern=r"^duppage\|"))
 application.add_handler(CommandHandler("sourcehealth", sourcehealth_cmd))
 application.add_handler(CommandHandler("missingepisodes", missingepisodes_cmd))
 application.add_handler(CommandHandler("trending",     trending_cmd))
@@ -8810,7 +8970,7 @@ def _log_handler_time(name, started):
 # ── Movie search (last — catch-all) ──
 application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, movie))
 
-print("✅ CineBot v12.7.0 Video Expiry + Bot Mention — Ready!")
+print("✅ CineBot v12.9 Advanced Reliability + Duplicate Pagination — Ready!")
 print(f"   Groq AI: {'✅' if GROQ_API else '❌'}")
 print(f"   Groq SDK: {'✅' if _groq_sdk_client else '❌ (pip install groq)'}")
 print(f"   TMDB: {'✅' if TMDB_API else '⚠️ optional'}")
