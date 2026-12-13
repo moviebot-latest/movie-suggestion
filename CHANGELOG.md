@@ -197,3 +197,12 @@
 - Delivered videos now warn at 29 minutes (one minute before expiry), with warning retries and reply-to-video context; deletion remains scheduled at 30 minutes with retry.
 - Duplicate audit now displays 10 candidates per page with Previous/Next navigation and retains Approve/Reject/Reviewed/Pending actions.
 - Existing server settings continue using the persistent JSON store; configure TURSO_DATABASE_URL and TURSO_AUTH_TOKEN to retain them across Render restarts/redeploys.
+
+## v13.0.1 — Duplicate review hardening
+- Duplicate review identity now includes normalized title, episode, quality, and language.
+- Duplicate audit groups exact variants separately; different resolutions/languages are not merged.
+- Added safe migration for `duplicate_reviews.quality` and `duplicate_reviews.language` on existing SQLite/Turso databases.
+- Preview is restricted to the exact reviewed quality/language variant.
+- Added read-only `/duplicateai` candidate review using Groq when configured, with strict episode/known-variant gates and no automatic approvals/deletions.
+- Approve/Reject/Reviewed cards display the result and schedule deletion after 10 seconds; Pending cards remain.
+- Added offline regression tests for duplicate keys, variant separation, and migration presence.

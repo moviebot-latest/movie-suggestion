@@ -103,3 +103,11 @@ The audit never deletes videos or index rows. A matching title/episode is a revi
 
 ### Duplicate video preview (v12.9.1)
 Each duplicate audit candidate includes an admin-only **🎬 Preview Videos** button. It copies up to 10 matching source messages to the admin chat so the admin can compare the actual video files before selecting Reviewed/Approve/Reject. The bot must still have access to each source group/message; inaccessible messages are reported and are not deleted or modified.
+
+### Duplicate review commands (v13.0.1)
+- `/duplicate <title> [SxxExx]` — inspect indexed matches.
+- `/duplicates` — paginated, variant-aware exact duplicate review (10 groups/page).
+- `/duplicateai <title> [SxxExx]` — conservative AI title-alias candidate review. It is read-only; AI suggestions are never auto-approved or deleted. Episode, known quality, and known language metadata must match.
+- Review cards support Preview Videos, Approve, Reject, Reviewed, and Pending. Approve/Reject/Reviewed cards are scheduled for cleanup after 10 seconds; Pending remains available.
+
+Run offline regression tests with `python -m unittest discover -s tests -v`.
