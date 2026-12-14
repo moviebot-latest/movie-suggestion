@@ -20,10 +20,9 @@
 | `GROQ_MODEL` | Optional | Groq model override; default is `openai/gpt-oss-20b` |
 | `TMDB_API` | Optional | TMDB API key for movie/series metadata |
 | `OMDB_API` | Optional | OMDb API key for movie metadata |
-| `DATABASE_URL` | Recommended | Neon PostgreSQL connection string; preferred persistent database. Use the Neon connection string and keep credentials private. |
-| `TURSO_DATABASE_URL` | Optional legacy | Turso database URL; used only when `DATABASE_URL` is not set. |
-| `TURSO_AUTH_TOKEN` | Optional legacy | Turso authentication token. |
-| Server URLs | Bot-managed | Admins update Server 1–6 with `/servers` or Admin Panel → Manage Servers. Settings are saved in Neon PostgreSQL and survive Render restarts/redeploys. Render `SERVER_S*_URL` variables are ignored. |
+| `TURSO_DATABASE_URL` | Required | Original Turso/libsql database URL. |
+| `TURSO_AUTH_TOKEN` | Required | Turso authentication token. Keep it private. |
+| Server URLs | Bot-managed | Admins update Server 1–6 with `/servers` or Admin Panel → Manage Servers. Settings are saved in Turso and survive Render restarts/redeploys. Render `SERVER_S*_URL` variables are ignored. |
 
 Default source IDs (used only when `GROUP_IDS` is not set):
 
@@ -44,18 +43,18 @@ Default source IDs (used only when `GROUP_IDS` is not set):
 
 ## Persistence warning
 
-When `DATABASE_URL` is set, the bot stores JSON settings, group indexes, expiry schedules, and healer records in Neon PostgreSQL. `DATABASE_URL` takes priority over the optional legacy Turso variables. If neither remote database is configured, the bot falls back to local SQLite/JSON files, which may be lost on Render restart or redeploy.
+The bot uses Turso/libsql exclusively for JSON settings, group indexes, expiry schedules, healer records, and other persistent state. Set both `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN`. Neon/PostgreSQL `DATABASE_URL` is ignored. The bot refuses to start if Turso is not configured, preventing accidental writes to ephemeral Render storage.
 
 ## Important
 
-Supported group media includes video, audio, voice, video notes, animation, photos, documents, archives and common image/audio/video extensions. Uploads without captions or filenames are indexed under a neutral media-type label. The source passed offline syntax and parser regression checks. Live Telegram update delivery, bot admin permissions, Neon connectivity and Render deployment must still be verified in your deployed environment.
+Supported group media includes video, audio, voice, video notes, animation, photos, documents, archives and common image/audio/video extensions. Uploads without captions or filenames are indexed under a neutral media-type label. The source passed offline syntax and parser regression checks. Live Telegram update delivery, bot admin permissions, Turso connectivity and Render deployment must still be verified in your deployed environment.
 
 
 ## v12.7.1 complete workflow notes
 - Preserves the existing Group 1 / Group 2 indexing and search features.
 - Delivered bot copies are tracked in `delivered_video_expiries`; the worker restores 29-minute warnings and 30-minute deletion deadlines after restart when the configured database is persistent.
 - Open episode requests can auto-close only when a newly indexed filename/caption contains an explicit season+episode tag and a conservative title match.
-- Configure Neon `DATABASE_URL` on Render for persistent database state. Legacy Turso is supported only when Neon is not configured.
+- Configure Turso credentials on Render for persistent database state. Turso is the only supported persistent backend.
 - Source-group messages are never deleted by the delivered-video expiry worker.
 
 ### Missing movie requests
@@ -99,7 +98,7 @@ The audit never deletes videos or index rows. A matching title/episode is a revi
 - Delivered bot copies expire 30 minutes after sending. A warning is sent at minute 29 and deletion retries continue after transient Telegram errors. Original source-group messages are not targeted.
 - Bot messages scheduled through the existing `auto_delete` helper are stored in the index database and resumed by the expiry worker after restart.
 - Duplicate audit (`/duplicates`) shows 10 candidates per page with Previous/Next buttons. Review actions update audit status only and never delete source videos.
-- To retain server links, settings, and expiry schedules across Render restarts/redeploys, configure Neon `DATABASE_URL`. Without a remote database, local Render disk persistence is not guaranteed.
+- To retain server links, settings, and expiry schedules across Render restarts/redeploys, configure Turso credentials. Without a remote database, local Render disk persistence is not guaranteed.
 
 
 ### Duplicate video preview (v12.9.1)
@@ -118,7 +117,7 @@ Run offline regression tests with `python -m unittest discover -s tests -v`.
 
 - Admins can send `/servers` or open `/admin` → **Manage Servers**.
 - Choose Server 1–6, send its new `https://` URL, then send the display name.
-- The complete server configuration is saved in the persistent JSON settings table in Neon PostgreSQL (`json_store`, key `servers`).
+- The complete server configuration is saved in the persistent JSON settings table in Turso/libsql (`json_store`, key `servers`).
 - On startup, the saved bot configuration is authoritative. Render `SERVER_S1_URL` … `SERVER_S6_URL` variables do not override it.
-- **Reset Default** restores the bundled defaults and saves that reset to Neon.
-- Keep `DATABASE_URL` configured for Neon; without a persistent database, local fallback files are not durable on Render.
+- **Reset Default** restores the bundled defaults and saves that reset to Turso.
+- Keep `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN` configured for Turso; without a persistent database, local fallback files are not durable on Render.

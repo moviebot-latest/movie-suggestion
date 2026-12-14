@@ -116,43 +116,30 @@ if GROQ_API:
 #                      PERSISTENT STORAGE
 # ═══════════════════════════════════════════════════════════════════
 
-# ── Persistent database backends: Neon PostgreSQL first, Turso second ──
-# Render/Neon deployments set DATABASE_URL.  Older deployments may still
-# use Turso's libsql URL + token.  Local SQLite is retained only as a
-# development fallback when neither remote database is configured.
-DATABASE_URL = (os.getenv("DATABASE_URL") or "").strip()
-TURSO_DATABASE_URL = os.getenv("TURSO_DATABASE_URL")
-TURSO_AUTH_TOKEN = os.getenv("TURSO_AUTH_TOKEN")
-_POSTGRES_ENABLED = bool(DATABASE_URL)
-_TURSO_ENABLED = bool(TURSO_DATABASE_URL and TURSO_AUTH_TOKEN) and not _POSTGRES_ENABLED
-_REMOTE_DB_ENABLED = _POSTGRES_ENABLED or _TURSO_ENABLED
+# ── Persistent database backend: Turso/libsql only ──
+# This bot's persistent state and group index use the original Turso database.
+# DATABASE_URL / PostgreSQL are intentionally not supported or consulted.
+TURSO_DATABASE_URL = (os.getenv("TURSO_DATABASE_URL") or "").strip()
+TURSO_AUTH_TOKEN = (os.getenv("TURSO_AUTH_TOKEN") or "").strip()
+_TURSO_ENABLED = bool(TURSO_DATABASE_URL and TURSO_AUTH_TOKEN)
+_REMOTE_DB_ENABLED = _TURSO_ENABLED
 
-if _POSTGRES_ENABLED:
-    try:
-        import psycopg
-    except ImportError as exc:
-        raise RuntimeError(
-            "DATABASE_URL is configured for Neon PostgreSQL, but psycopg is missing. "
-            "Install project requirements before starting the bot."
-        ) from exc
-elif _TURSO_ENABLED:
-    try:
-        import libsql
-    except ImportError as exc:
-        raise RuntimeError(
-            "TURSO_DATABASE_URL is configured but libsql is missing. "
-            "Install project requirements before starting the bot."
-        ) from exc
+if not _TURSO_ENABLED:
+    raise RuntimeError(
+        "Turso is required. Set TURSO_DATABASE_URL and TURSO_AUTH_TOKEN in Render Environment. "
+        "The bot no longer supports Neon/DATABASE_URL."
+    )
 
-if not _REMOTE_DB_ENABLED:
-    print("⚠️ PERSISTENCE WARNING: DATABASE_URL/Turso are not active; local SQLite/JSON data may be lost on Render restart/redeploy.")
-elif _POSTGRES_ENABLED:
-    print("✅ Persistent storage: Neon/PostgreSQL DATABASE_URL enabled.")
-else:
-    print("✅ Persistent storage: Turso/libsql enabled.")
+try:
+    import libsql
+except ImportError as exc:
+    raise RuntimeError(
+        "TURSO_DATABASE_URL is configured but libsql is missing. Install project requirements."
+    ) from exc
+
+print("✅ Persistent storage: Turso/libsql enabled (exclusive backend).")
 
 _turso_local = threading.local()
-_postgres_local = threading.local()
 
 
 def _get_turso_conn():
@@ -164,15 +151,6 @@ def _get_turso_conn():
     return conn
 
 
-def _get_postgres_conn():
-    """Return a thread-local Neon PostgreSQL connection with TLS required."""
-    conn = getattr(_postgres_local, "conn", None)
-    if conn is None or getattr(conn, "closed", False):
-        conn = psycopg.connect(DATABASE_URL, sslmode="require", connect_timeout=15)
-        _postgres_local.conn = conn
-    return conn
-
-
 class _TursoConnWrapper:
     """Keep the thread-local libsql connection alive across call-site close()."""
     def __init__(self, real_conn):
@@ -180,199 +158,13 @@ class _TursoConnWrapper:
     def __getattr__(self, name):
         return getattr(self._real, name)
     def close(self):
+        # Connections are thread-local and reused by legacy DB call sites.
         pass
 
 
-class _PGCursorWrapper:
-    """Expose psycopg cursors using the tuple/description shape used by sqlite3."""
-    def __init__(self, cursor, description=None, rows=None):
-        self._cursor = cursor
-        self._description = description
-        self._rows = rows
-        self._position = 0
-    @property
-    def description(self):
-        if self._description is not None:
-            return self._description
-        desc = self._cursor.description
-        return [(col.name,) for col in desc] if desc else None
-    @property
-    def rowcount(self):
-        return self._cursor.rowcount if self._cursor is not None else len(self._rows or [])
-    def fetchone(self):
-        if self._rows is not None:
-            if self._position >= len(self._rows):
-                return None
-            row = self._rows[self._position]
-            self._position += 1
-            return row
-        return self._cursor.fetchone()
-    def fetchall(self):
-        if self._rows is not None:
-            rows = self._rows[self._position:]
-            self._position = len(self._rows)
-            return rows
-        return self._cursor.fetchall()
-
-
-class _PGCursorProxy:
-    """Cursor facade for the few legacy call sites that call con.cursor()."""
-    def __init__(self, connection):
-        self._connection = connection
-        self._cursor = None
-    def execute(self, query, params=()):
-        self._cursor = self._connection.execute(query, params)
-        return self
-    @property
-    def rowcount(self):
-        return self._cursor.rowcount if self._cursor else -1
-    @property
-    def description(self):
-        return self._cursor.description if self._cursor else None
-    def fetchone(self):
-        return self._cursor.fetchone() if self._cursor else None
-    def fetchall(self):
-        return self._cursor.fetchall() if self._cursor else []
-
-
-class _PostgresConnWrapper:
-    """Small SQLite-SQL compatibility layer for the bot's existing DB calls.
-
-    It translates positional placeholders, SQLite INSERT conflict syntax,
-    AUTOINCREMENT DDL and PRAGMA table_info. The actual data lives in Neon.
-    """
-    _PRIMARY_KEYS = {
-        "transient_message_expiries": ("chat_id", "message_id"),
-        "delivered_video_expiries": ("chat_id", "message_id"),
-    }
-
-    def __init__(self, real_conn):
-        self._real = real_conn
-
-    @staticmethod
-    def _translate(query):
-        sql = str(query).strip()
-        pragma = re.match(r"PRAGMA\s+table_info\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)\s*;?$", sql, re.I)
-        if pragma:
-            return ("__PRAGMA_TABLE_INFO__", pragma.group(1))
-
-        sql = re.sub(r"INTEGER\s+PRIMARY\s+KEY\s+AUTOINCREMENT", "BIGSERIAL PRIMARY KEY", sql, flags=re.I)
-        # SQLite GROUP_CONCAT is PostgreSQL STRING_AGG; cast numeric chat/message
-        # identifiers explicitly because PostgreSQL does not concatenate bigint
-        # with text implicitly.
-        sql = re.sub(
-            r"GROUP_CONCAT\(\s*chat_id\s*\|\|\s*':'\s*\|\|\s*message_id\s*,\s*', '\s*\)",
-            "STRING_AGG(chat_id::text || ':' || message_id::text, ', ')",
-            sql, flags=re.I,
-        )
-        replace_match = re.match(
-            r"INSERT\s+OR\s+REPLACE\s+INTO\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]+)\)\s*(VALUES\s*\(.*\))\s*;?$",
-            sql, re.I | re.S,
-        )
-        if replace_match:
-            table, col_text, values_part = replace_match.groups()
-            columns = [c.strip().strip('"`') for c in col_text.split(",")]
-            keys = _PostgresConnWrapper._PRIMARY_KEYS.get(table.lower())
-            if not keys:
-                raise RuntimeError(f"No safe PostgreSQL conflict key configured for INSERT OR REPLACE table {table}")
-            updates = [c for c in columns if c not in keys]
-            if table.lower() == "delivered_video_expiries":
-                # SQLite REPLACE would recreate omitted retry columns at their
-                # defaults. Preserve that behavior when a delivery is rescheduled.
-                updates.extend([
-                    "warning_attempts=0", "delete_attempts=0",
-                    "warning_next_retry_at=0", "delete_next_retry_at=0",
-                    "last_error=NULL",
-                ])
-            if not updates:
-                conflict = f" ON CONFLICT ({', '.join(keys)}) DO NOTHING"
-            else:
-                assignments = [
-                    (f"{c}=EXCLUDED.{c}" if "=" not in c else c)
-                    for c in updates
-                ]
-                conflict = f" ON CONFLICT ({', '.join(keys)}) DO UPDATE SET " + ", ".join(assignments)
-            sql = f"INSERT INTO {table} ({col_text}) {values_part}{conflict}"
-        else:
-            ignored = bool(re.match(r"INSERT\s+OR\s+IGNORE\s+INTO\s+", sql, re.I))
-            if ignored:
-                sql = re.sub(r"^INSERT\s+OR\s+IGNORE\s+INTO\s+", "INSERT INTO ", sql, count=1, flags=re.I)
-                sql = sql.rstrip().rstrip(";") + " ON CONFLICT DO NOTHING"
-        # All existing query parameters are positional SQLite-style question marks.
-        sql = sql.replace("?", "%s")
-        return (sql, None)
-
-    def execute(self, query, params=()):
-        translated, table = self._translate(query)
-        if translated == "__PRAGMA_TABLE_INFO__":
-            cur = self._real.cursor()
-            cur.execute(
-                "SELECT c.ordinal_position - 1, c.column_name, c.data_type, "
-                "CASE WHEN c.is_nullable='NO' THEN 1 ELSE 0 END, c.column_default, "
-                "CASE WHEN EXISTS (SELECT 1 FROM information_schema.table_constraints tc "
-                "JOIN information_schema.key_column_usage kcu "
-                "ON tc.constraint_name=kcu.constraint_name AND tc.table_schema=kcu.table_schema "
-                "WHERE tc.constraint_type='PRIMARY KEY' AND tc.table_schema=current_schema() "
-                "AND tc.table_name=c.table_name AND kcu.column_name=c.column_name) THEN 1 ELSE 0 END "
-                "FROM information_schema.columns c WHERE c.table_schema=current_schema() "
-                "AND c.table_name=%s ORDER BY c.ordinal_position",
-                (table,),
-            )
-            return _PGCursorWrapper(cur)
-        cur = self._real.cursor()
-        try:
-            cur.execute(translated, params or ())
-        except Exception:
-            # A failed PostgreSQL statement aborts the current transaction.
-            # Roll it back here so one bad row/query cannot poison this worker's
-            # thread-local connection for every later bot operation.
-            try:
-                self._real.rollback()
-            except Exception:
-                pass
-            raise
-        return _PGCursorWrapper(cur)
-
-    def executescript(self, script):
-        # These schema scripts contain ordinary CREATE TABLE/INDEX statements;
-        # there are no procedural blocks or semicolons inside string literals.
-        last = None
-        try:
-            for statement in str(script).split(";"):
-                if statement.strip():
-                    last = self.execute(statement)
-            return last
-        except Exception:
-            try:
-                self._real.rollback()
-            except Exception:
-                pass
-            raise
-
-    def cursor(self):
-        return _PGCursorProxy(self)
-    def commit(self):
-        self._real.commit()
-    def rollback(self):
-        self._real.rollback()
-    def close(self):
-        # End any read transaction, then retain the thread-local connection.
-        try:
-            self._real.commit()
-        except Exception:
-            try:
-                self._real.rollback()
-            except Exception:
-                pass
-
-
 def _sqlite_connect(local_file: str):
-    """Return the configured persistent backend with the legacy DB-API shape."""
-    if _POSTGRES_ENABLED:
-        return _PostgresConnWrapper(_get_postgres_conn())
-    if _TURSO_ENABLED:
-        return _TursoConnWrapper(_get_turso_conn())
-    return sqlite3.connect(local_file)
+    """Return the exclusive Turso backend using the legacy DB-API shape."""
+    return _TursoConnWrapper(_get_turso_conn())
 
 _json_store_lock = threading.Lock()
 JSON_STORE_FILE = "json_store.db"  # logical remote JSON settings table name
@@ -412,7 +204,7 @@ FILES = {
     "_group_state": "_group_state.json",
 }
 
-# Server URLs are managed inside Telegram and persisted in Neon PostgreSQL.
+# Server URLs are managed inside Telegram and persisted in Turso/libsql.
 # Keep these as first-run/reset defaults only; Render SERVER_S*_URL variables
 # intentionally do not override admin changes.
 DEFAULT_SERVERS = {
@@ -481,9 +273,9 @@ def save_json(key, data):
 def load_servers():
     """Load bot-managed server settings from persistent storage.
 
-    Neon/PostgreSQL is authoritative when configured. Render environment
-    variables are deliberately ignored for server URLs so admin edits made
-    in Telegram survive restarts and redeploys.
+    Turso is authoritative for server settings. Render environment variables
+    are deliberately ignored for server URLs so admin edits made in Telegram
+    survive restarts and redeploys.
     """
     data = load_json("servers", {k: v.copy() for k, v in DEFAULT_SERVERS.items()})
     if not isinstance(data, dict):
@@ -7485,7 +7277,7 @@ async def servers_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("⛔ Admin only.")
         return
     servers = load_servers()
-    text = "📡 *Server Manager (Neon saved)*\n━━━━━━━━━━━━━━━━━━\n\n"
+    text = "📡 *Server Manager (Turso saved)*\n━━━━━━━━━━━━━━━━━━\n\n"
     keyboard = []
     for i in range(1, 7):
         item = servers[f"s{i}"]
@@ -7553,7 +7345,7 @@ async def adm_recv_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception as exc:
         try: await loader.delete()
         except: pass
-        await update.message.reply_text(f"❌ Neon database mein save nahi hua: {exc}. Dobara try karo.")
+        await update.message.reply_text(f"❌ Turso database mein save nahi hua: {exc}. Dobara try karo.")
         return ConversationHandler.END
     try: await loader.delete()
     except: pass

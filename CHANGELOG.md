@@ -1,3 +1,10 @@
+## v13.1.2 — Restore Turso-only storage
+- Removed Neon/PostgreSQL selection and psycopg dependency.
+- Turso/libsql is now the exclusive persistent backend for the entire bot.
+- Startup requires both TURSO_DATABASE_URL and TURSO_AUTH_TOKEN; no silent local SQLite fallback on Render.
+- Group index, JSON settings, request state, expiry timers, and healer records all use the same Turso database.
+- Existing Turso tables and records are retained; no destructive database reset or re-index operation is performed by this code change.
+
 ## v13.1.1 — Bot-managed persistent server URLs
 
 - Added `/servers` as a direct admin shortcut to the existing in-bot Server Manager.
