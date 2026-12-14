@@ -1015,7 +1015,7 @@ def get_tmdb_tv_details(tv_id):
     try:
         response = requests.get(
             f"https://api.themoviedb.org/3/tv/{int(tv_id)}",
-            params={"api_key": TMDB_API, "language": "en-US"}, timeout=8
+            params={"api_key": TMDB_API, "language": "en-US", "append_to_response": "external_ids"}, timeout=8
         )
         response.raise_for_status()
         return response.json()
@@ -1069,6 +1069,26 @@ def get_tmdb_tv_season(tv_id, season_number):
         return None
 
 
+def get_omdb_tv_season(imdb_id, season_number):
+    """Optional IMDb/OMDb episode-list cross-check for one regular season."""
+    if not OMDB_API or not imdb_id or int(season_number) <= 0:
+        return None
+    try:
+        response = requests.get(
+            "https://www.omdbapi.com/",
+            params={"i": str(imdb_id), "Season": int(season_number), "apikey": OMDB_API},
+            timeout=8,
+        )
+        response.raise_for_status()
+        data = response.json()
+        if data.get("Response") != "True":
+            return None
+        return data
+    except Exception as exc:
+        print(f"[OMDB TV SEASON] IMDb cross-check failed: {exc}")
+        return None
+
+
 _TV_GENRES = {
     "action": 10759, "adventure": 10759, "animation": 16, "comedy": 35,
     "crime": 80, "documentary": 99, "drama": 18, "family": 10751,
@@ -1106,7 +1126,11 @@ async def _send_series_card(message, context, tv_id, user=None):
     title = detail.get("name") or detail.get("original_name") or "Unknown Series"
     year = (detail.get("first_air_date") or "")[:4] or "N/A"
     seasons = [x for x in detail.get("seasons", []) if int(x.get("season_number", 0)) >= 0]
-    total_eps = sum(int(x.get("episode_count") or 0) for x in seasons)
+    regular_seasons = [x for x in seasons if int(x.get("season_number", 0)) > 0]
+    special_season = next((x for x in seasons if int(x.get("season_number", 0)) == 0), None)
+    total_eps = sum(int(x.get("episode_count") or 0) for x in regular_seasons)
+    special_eps = int((special_season or {}).get("episode_count") or 0)
+    imdb_id = (detail.get("external_ids") or {}).get("imdb_id") or ""
     genres = ", ".join(x.get("name", "") for x in detail.get("genres", []) if x.get("name")) or "N/A"
     networks = ", ".join(x.get("name", "") for x in detail.get("networks", [])[:3] if x.get("name")) or "N/A"
     countries = ", ".join(detail.get("origin_country", [])[:3]) or "N/A"
@@ -1123,8 +1147,10 @@ async def _send_series_card(message, context, tv_id, user=None):
         f"━━━━━━━━━━━━━━━━━━\n"
         f"{rating_line}\n"
         f"🎭 `{genres}`\n"
-        f"📚 *Seasons:* `{len(seasons)}`  ·  *Episodes:* `{total_eps}`\n"
-        f"📡 *Status:* `{status}`\n"
+        f"📚 *Regular seasons:* `{len(regular_seasons)}`  ·  *Episodes:* `{total_eps}`\n"
+        + (f"🎞 *Specials / Bonus:* `{special_eps}`\n" if special_eps else "")
+        + (f"🔎 [IMDb reference](https://www.imdb.com/title/{imdb_id}/)\n" if imdb_id else "")
+        + f"📡 *Status:* `{status}`\n"
         f"⏱ *Runtime:* `{runtime}`\n"
         f"🌍 *Origin:* `{countries}`\n"
         f"🏢 *Network:* `{networks}`\n"
@@ -1329,59 +1355,99 @@ async def series_page_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 def _normalise_series_episode_tag(value):
+    """Normalize stored tags (including legacy zero-padding) to SxxExx."""
     match = re.fullmatch(r"S0*(\d{1,2})E0*(\d{1,5})", str(value or "").strip(), re.I)
     return f"S{int(match.group(1)):02d}E{int(match.group(2)):02d}" if match else ""
 
 
-def _series_index_rows(show_title: str, season_no: int, episode_no: int = None) -> list:
-    """Find series episodes directly in the index, without generic fuzzy-title thresholds.
+def _series_title_tokens(value):
+    stop = {"the", "a", "an", "of", "in", "on", "at", "to", "and", "or", "series", "show", "tv"}
+    return {w for w in re.findall(r"[a-z0-9]+", str(value or "").lower()) if len(w) > 1 and w not in stop}
 
-    Upload captions often append promotional text (for example, "use our bot for
-    latest movies...") to clean_title. Generic grp_search then gives a low title
-    similarity score and incorrectly hides real indexed episodes. This lookup
-    uses distinctive title tokens plus the canonical stored season prefix.
+
+def _series_index_rows(show_title: str, season_no: int, episode_no: int = None, aliases=None) -> list:
+    """Alias-aware series lookup with strict title-token and exact episode matching.
+
+    Reads existing Turso group_files rows only; it does not mutate or rebuild the index.
     """
-    stop = {"the", "a", "an", "of", "in", "on", "at", "to", "and", "or", "series"}
-    words = [w for w in re.findall(r"\w+", str(show_title or "").lower()) if len(w) > 2 and w not in stop]
-    if not words:
+    title_values = [show_title] + list(aliases or [])
+    title_sets = [_series_title_tokens(x) for x in title_values if x]
+    title_sets = [x for x in title_sets if x]
+    if not title_sets:
         return []
-    # Require the strongest available title token, then rank rows by how many
-    # title tokens they contain. This supports both clean titles and captions
-    # polluted with channel advertisements without matching unrelated episodes.
-    token = max(words, key=len)
-    season_prefix = f"S{int(season_no):02d}E%"
-    sql = "SELECT * FROM group_files WHERE lower(coalesce(clean_title,'')) LIKE ? AND upper(coalesce(episode,'')) LIKE ?"
-    params = [f"%{token}%", season_prefix]
-    rows = _db_grp_fetch(sql + " ORDER BY message_id DESC", tuple(params))
-    if not rows:
-        # Legacy rows may contain season tags with non-padded season numbers.
-        legacy = f"S{int(season_no)}E%"
-        rows = _db_grp_fetch(
-            "SELECT * FROM group_files WHERE lower(coalesce(clean_title,'')) LIKE ? AND upper(coalesce(episode,'')) LIKE ? ORDER BY message_id DESC",
-            (f"%{token}%", legacy),
-        )
-    # Prefer rows matching more of the canonical show name; keep every quality
-    # and language variant for the requested episode.
-    def title_score(row):
-        title = str(row.get("clean_title") or "").lower()
-        return sum(1 for word in words if word in title)
-    rows.sort(key=lambda row: (title_score(row), int(row.get("message_id") or 0)), reverse=True)
+    target_tokens = max(title_sets, key=len)
+    all_tokens = sorted(set().union(*title_sets))
+    token_clause = " OR ".join(["lower(coalesce(clean_title,'')) LIKE ?"] * len(all_tokens))
+    season_no = int(season_no)
+    title_params = tuple(f"%{word}%" for word in all_tokens)
     if episode_no is not None:
-        wanted = f"S{int(season_no):02d}E{int(episode_no):02d}"
-        rows = [row for row in rows if _normalise_series_episode_tag(row.get("episode")) == wanted]
-    return rows
+        # Filter the requested episode in SQL before any row cap, so old
+        # episodes in long-running serials cannot be hidden by newer uploads.
+        season_forms = {f"{season_no:02d}", str(season_no)}
+        episode_forms = {f"{int(episode_no):04d}", f"{int(episode_no):02d}", str(int(episode_no))}
+        exact_tags = sorted({f"S{ss}E{ee}" for ss in season_forms for ee in episode_forms})
+        placeholders = ",".join("?" for _ in exact_tags)
+        sql = (f"SELECT * FROM group_files WHERE ({token_clause}) "
+               f"AND upper(coalesce(episode,'')) IN ({placeholders}) ORDER BY message_id DESC")
+        rows = _db_grp_fetch(sql, title_params + tuple(exact_tags))
+    else:
+        rows = []
+        for prefix in dict.fromkeys((f"S{season_no:02d}E%", f"S{season_no}E%")):
+            sql = (f"SELECT * FROM group_files WHERE ({token_clause}) "
+                   "AND upper(coalesce(episode,'')) LIKE ? ORDER BY message_id DESC LIMIT 50000")
+            rows = _db_grp_fetch(sql, title_params + (prefix,))
+            if rows:
+                break
+    if not rows:
+        return []
+
+    def title_score(row):
+        row_tokens = _series_title_tokens(row.get("clean_title"))
+        best = 0.0
+        for tokens in title_sets:
+            # Ignore one-word aliases when the canonical title has multiple
+            # meaningful words; they are too broad for reliable show matching.
+            if len(tokens) == 1 and len(target_tokens) > 1:
+                continue
+            matched = len(tokens & row_tokens)
+            if len(tokens) >= 2 and matched < 2:
+                continue
+            overlap = matched / max(1, len(tokens))
+            best = max(best, overlap)
+        return best
+
+    filtered = []
+    for row in rows:
+        score = title_score(row)
+        min_score = 0.60 if len(target_tokens) >= 3 else 0.50
+        if score >= min_score:
+            row["_series_title_score"] = score
+            filtered.append(row)
+    if episode_no is not None:
+        wanted = f"S{season_no:02d}E{int(episode_no):02d}"
+        filtered = [r for r in filtered if _normalise_series_episode_tag(r.get("episode")) == wanted]
+    filtered.sort(key=lambda r: (
+        -float(r.get("_series_title_score", 0)),
+        -_quality_rank(r.get("quality")),
+        str(r.get("language") or "").lower(),
+        int(r.get("chat_id") or 0),
+        int(r.get("message_id") or 0),
+    ))
+    return filtered
 
 
-async def _series_indexed_episode_tags(show_title: str, season_no: int):
+async def _series_indexed_episode_tags(show_title: str, season_no: int, aliases=None):
     """Return indexed episode tags using direct season/title matching."""
     try:
         rows = await asyncio.wait_for(
-            asyncio.to_thread(_series_index_rows, show_title, season_no), timeout=25
+            asyncio.to_thread(_series_index_rows, show_title, season_no, None, aliases), timeout=25
         )
     except Exception as exc:
         print(f"[SERIES-INDEX-LOOKUP-ERROR] {show_title} S{season_no:02d}: {exc}")
         return set()
-    return {_normalise_series_episode_tag(r.get("episode")) for r in rows if _normalise_series_episode_tag(r.get("episode"))}
+    # SxxE0000 denotes a season pack, not an individual indexed episode.
+    tags = {_normalise_series_episode_tag(r.get("episode")) for r in rows if _normalise_series_episode_tag(r.get("episode"))}
+    return {tag for tag in tags if int(tag.split("E", 1)[1]) > 0}
 
 
 async def series_season_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1399,10 +1465,21 @@ async def series_season_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not detail or not season:
         await query.message.reply_text("❌ Season details load nahi hue.")
         return
-    show = detail.get("name") or "Series"
+    show = detail.get("name") or detail.get("original_name") or "Series"
+    aliases = [detail.get("original_name")] if detail.get("original_name") and detail.get("original_name") != show else []
     episodes = season.get("episodes", [])
     season_name = season.get("name") or (f"Season {season_no}" if season_no else "Specials")
-    indexed_tags = await _series_indexed_episode_tags(show, season_no)
+    indexed_tags = await _series_indexed_episode_tags(show, season_no, aliases)
+    imdb_id = (detail.get("external_ids") or {}).get("imdb_id") or ""
+    imdb_season = await asyncio.to_thread(get_omdb_tv_season, imdb_id, season_no) if season_no > 0 and imdb_id and OMDB_API else None
+    imdb_episodes = (imdb_season or {}).get("Episodes") or []
+    imdb_check_line = ""
+    if imdb_season is not None:
+        imdb_count = len(imdb_episodes)
+        imdb_check_line = (f"\n🔎 *IMDb/OMDb cross-check:* `{imdb_count}` episodes · "
+                           + ("count matches TMDB" if imdb_count == len(episodes) else f"TMDB lists `{len(episodes)}`; count differs"))
+    elif season_no > 0 and imdb_id and not OMDB_API:
+        imdb_check_line = "\n🔎 _IMDb reference available; set OMDB_API for automatic episode-count cross-check._"
     keyboard = []
     page_size = 8
     for ep in episodes[:page_size]:
@@ -1418,7 +1495,8 @@ async def series_season_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = (
         f"📺 *{show}*\n"
         f"📚 *{season_name}* · `{len(episodes)} episodes`\n"
-        f"🟢 *Indexed episodes found:* `{len(indexed_tags)}`\n"
+        f"🟢 *Indexed episodes found:* `{len(indexed_tags)}`"
+        + imdb_check_line + "\n"
         f"━━━━━━━━━━━━━━━━━━\n"
         + (f"_{overview[:300]}_\n\n" if overview else "")
         + "Select an episode to check Telegram index availability.\n"
@@ -1441,8 +1519,9 @@ async def series_episode_page_cb(update: Update, context: ContextTypes.DEFAULT_T
         return
     episodes = season.get("episodes", [])
     detail = await asyncio.to_thread(get_tmdb_tv_details, tv_id)
-    show = (detail or {}).get("name") or "Series"
-    indexed_tags = await _series_indexed_episode_tags(show, season_no)
+    show = (detail or {}).get("name") or (detail or {}).get("original_name") or "Series"
+    aliases = [(detail or {}).get("original_name")] if (detail or {}).get("original_name") and (detail or {}).get("original_name") != show else []
+    indexed_tags = await _series_indexed_episode_tags(show, season_no, aliases)
     page_size = 8
     subset = episodes[page * page_size:(page + 1) * page_size]
     keyboard = []
@@ -1471,10 +1550,11 @@ async def _search_indexed_series_episode(message, context, tv_id, season_no, epi
         await message.reply_text("❌ Series title resolve nahi hua.")
         return
     title = detail.get("name") or detail.get("original_name") or ""
+    aliases = [detail.get("original_name")] if detail.get("original_name") and detail.get("original_name") != title else []
     wanted = f"S{season_no:02d}E{episode_no:02d}"
     try:
         results = await asyncio.wait_for(
-            asyncio.to_thread(_series_index_rows, title, season_no, episode_no), timeout=30
+            asyncio.to_thread(_series_index_rows, title, season_no, episode_no, aliases), timeout=30
         )
     except Exception as exc:
         print(f"[SERIES-EPISODE-LOOKUP-ERROR] {title} {wanted}: {exc}")
@@ -1533,12 +1613,16 @@ async def series_episode_search_cmd(update: Update, context: ContextTypes.DEFAUL
         return
     register_user(update.effective_user)
     raw = " ".join(context.args).strip() if context.args else ""
+    special_match = re.search(r"\b(?:Bonus|Special|Extra|OVA|OAV|BTS|Reunion|Aftershow|Behind\s+The\s+Scenes)\s*(?:Episode|Ep)?\s*[-_. #]?\s*(\d{1,5})\b", raw, re.I)
     match = re.search(r"\bS\s*(\d{1,2})\s*[-_. ]?\s*E\s*(\d{1,5})\b", raw, re.I)
     if not match:
         match = re.search(r"\bSeason\s*(\d{1,2})\s*Episode\s*(\d{1,5})\b", raw, re.I)
     if match:
         season_no, episode_no = int(match.group(1)), int(match.group(2))
         title = raw[:match.start()] + raw[match.end():]
+    elif special_match:
+        season_no, episode_no = 0, int(special_match.group(1))
+        title = raw[:special_match.start()] + raw[special_match.end():]
     else:
         match = re.search(r"\b(?:Episode|Ep)\s*(\d{1,5})\b", raw, re.I)
         if not match:
@@ -1546,7 +1630,8 @@ async def series_episode_search_cmd(update: Update, context: ContextTypes.DEFAUL
             return
         season_no, episode_no = 0, int(match.group(1))
         title = raw[:match.start()] + raw[match.end():]
-    title = title.strip(" -_.")
+    title = re.sub(r"\b(?:bonus|special|extra|ova|oav|bts|reunion|aftershow|behind\s+the\s+scenes)\b", " ", title, flags=re.I)
+    title = re.sub(r"\s+", " ", title).strip(" -_.,")
     rows = await asyncio.to_thread(get_tmdb_tv_search_candidates, title, None, 6)
     if not rows:
         await update.message.reply_text(f"❌ '{title}' series TMDB par nahi mili.")
@@ -3942,6 +4027,17 @@ def _grp_init_db():
                 created_at REAL NOT NULL,
                 UNIQUE(requester_id, movie_title, year)
             );
+            CREATE TABLE IF NOT EXISTS episode_corrections (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id INTEGER NOT NULL,
+                message_id INTEGER NOT NULL,
+                old_title TEXT,
+                old_episode TEXT,
+                new_title TEXT NOT NULL,
+                new_episode TEXT NOT NULL,
+                changed_by INTEGER NOT NULL,
+                changed_at REAL NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS duplicate_reviews (
                 review_key TEXT PRIMARY KEY,
                 title TEXT NOT NULL,
@@ -3999,14 +4095,15 @@ _RE_QUALITY  = re.compile(r'\b(4K|2160p|1080p|720p|480p|360p|HDRip|BluRay|WEB-?D
 _RE_LANG     = re.compile(r'\b(Hindi|English|Tamil|Telugu|Malayalam|Kannada|Punjabi|Bengali|Dual|Multi)\b', re.I)
 _RE_YEAR     = re.compile(r'\b(19|20)\d{2}\b')
 # Accept common TV tags and Indian serial filename conventions.
-_RE_SE       = re.compile(r"\b(?:S\s*\d{1,2}\s*[-_. ]?\s*E\s*\d{1,5}|Season\s*\d{1,2}\s*Episode\s*\d{1,5}|S\s*\d{1,2}\s*Episode\s*\d{1,5})\b", re.I)
+_RE_SE       = re.compile(r"\b(?:S\s*\d{1,2}\s*[-_. ]?\s*E\s*[-_. ]?\s*\d{1,5}|Season\s*\d{1,2}\s*Episode\s*[-_. ]?\s*\d{1,5}|S\s*\d{1,2}\s*Episode\s*[-_. ]?\s*\d{1,5})\b", re.I)
 _RE_EP_ONLY  = re.compile(r"\b(?:Episode|Ep|E)\s*[-_. ]?\s*(\d{1,5})\b", re.I)
+_RE_SPECIAL_EP = re.compile(r"\b(?:Bonus|Special|Extra|OVA|OAV|BTS|Reunion|Aftershow|Behind\s+The\s+Scenes)\s*(?:Episode|Ep)?\s*[-_. #]?\s*(\d{1,5})\b", re.I)
 # Season packs such as "Panchayat S5 1080p" (no per-episode tag).
 _RE_SEASON_ONLY = re.compile(r"\b(?:Season\s*(\d{1,2})|S\s*(\d{1,2}))\b", re.I)
 _RE_JUNK     = re.compile(
     r'\b(NF|AMZN|DSNP|HMAX|HDTV|WEB|DL|DDP\d*[.\s]?\d*|AAC\d*[.\s]?\d*|'
     r'H[.\s]?26[45]|x26[45]|AV1|HEVC|AVC|10bit|HDR|SDR|DD\+?\s?5?[.\s]?1?|'
-    r'ESUB|ESUBS|BluRay|BRRip|BDRip|CAMRip|mkv|mp4|avi|mov|ts|srt|idx|sub)\b', re.I
+    r'ESUB|ESUBS|BluRay|BRRip|BDRip|CAMRip|mkv|mp4|avi|mov|ts|srt|idx|sub|HQ|HD|Kbps)\b', re.I
 )
 
 def _parse_caption(caption: str) -> dict:
@@ -4017,21 +4114,25 @@ def _parse_caption(caption: str) -> dict:
     lang_m = _RE_LANG.search(text)
     year_m = _RE_YEAR.search(text)
     season_m = _RE_SE.search(text)
-    ep_m = _RE_EP_ONLY.search(text) if not season_m else None
-    season_only_m = _RE_SEASON_ONLY.search(text) if not season_m and not ep_m else None
+    special_ep_m = _RE_SPECIAL_EP.search(text) if not season_m else None
+    ep_m = _RE_EP_ONLY.search(text) if not season_m and not special_ep_m else None
+    season_only_m = _RE_SEASON_ONLY.search(text) if not season_m and not ep_m and not special_ep_m else None
     quality = quality_m.group(0).upper() if quality_m else "N/A"
     language = lang_m.group(0).title() if lang_m else "N/A"
     year = year_m.group(0) if year_m else ""
     season_ep = ""
     if season_m:
         raw_tag = season_m.group(0)
-        m = re.search(r"S\s*(\d{1,2})\s*[-_. ]?\s*E\s*(\d{1,5})", raw_tag, re.I)
+        m = re.search(r"S\s*(\d{1,2})\s*[-_. ]?\s*E\s*[-_. ]?\s*(\d{1,5})", raw_tag, re.I)
         if not m:
-            m = re.search(r"Season\s*(\d{1,2})\s*Episode\s*(\d{1,5})", raw_tag, re.I)
+            m = re.search(r"Season\s*(\d{1,2})\s*Episode\s*[-_. ]?\s*(\d{1,5})", raw_tag, re.I)
         if not m:
-            m = re.search(r"S\s*(\d{1,2})\s*Episode\s*(\d{1,5})", raw_tag, re.I)
+            m = re.search(r"S\s*(\d{1,2})\s*Episode\s*[-_. ]?\s*(\d{1,5})", raw_tag, re.I)
         if m:
             season_ep = f"S{int(m.group(1)):02d}E{int(m.group(2)):04d}"
+    elif special_ep_m:
+        # Bonus/special entries are kept in Season 0, separate from regular seasons.
+        season_ep = f"S00E{int(special_ep_m.group(1)):04d}"
     elif ep_m:
         # Episode-only serials are stored with season 00 (unknown), not guessed.
         season_ep = f"S00E{int(ep_m.group(1)):04d}"
@@ -4042,10 +4143,13 @@ def _parse_caption(caption: str) -> dict:
         season_ep = f"S{int(season_no):02d}E0000"
 
     clean = text
-    for pattern in (_RE_QUALITY, _RE_LANG, _RE_YEAR, _RE_SE, _RE_EP_ONLY, _RE_SEASON_ONLY, _RE_JUNK):
+    clean = re.sub(r"\b(?:Dual\s+Audio|UnCut\s+South\s+Movie|Web\s+Series)\b", " ", clean, flags=re.I)
+    clean = re.sub(r"\b\d{2,4}\s*Kbps\b", " ", clean, flags=re.I)
+    for pattern in (_RE_QUALITY, _RE_LANG, _RE_YEAR, _RE_SE, _RE_SPECIAL_EP, _RE_EP_ONLY, _RE_SEASON_ONLY, _RE_JUNK):
         clean = pattern.sub("", clean)
     clean = re.sub(r"@\w+", "", clean)
     clean = re.sub(r"\b(?:episode|ep)\b", "", clean, flags=re.I)
+    clean = re.sub(r"[()\[\]{}+,&]+", " ", clean)
     clean = re.sub(r"\s+", " ", clean).strip(" -_.")
     return {"clean_title": clean, "quality": quality, "language": language,
             "year": year, "season_ep": season_ep}
@@ -4399,6 +4503,12 @@ async def _ai_semantic_rerank(query: str, candidates: List[dict], top_n: int = 8
         return {}
 
 
+def _bare_episode_selector(title_only: str):
+    """Return a trailing bare episode number, after year/season have been stripped."""
+    match = re.search(r"(?:^|\s)(\d{1,5})\s*$", str(title_only or ""))
+    return int(match.group(1)) if match else None
+
+
 async def grp_search(raw_query: str, limit: int = 5) -> List[dict]:
     """
     Search group index for a movie title.
@@ -4433,18 +4543,28 @@ async def grp_search(raw_query: str, limit: int = 5) -> List[dict]:
     episode_only_match = None if episode_query_match else re.search(
         r"\b(?:Episode|Ep)\s*[-_. ]?\s*(\d{1,5})\b", raw_clean, re.I
     )
+    # Long-running Indian serials are commonly searched as "TMKOC 4888".
+    # Treat a final bare number as an episode selector (not a season).
+    bare_episode_number = None if episode_query_match or episode_only_match else _bare_episode_selector(title_only)
     if episode_query_match:
         nums = [g for g in episode_query_match.groups() if g is not None]
         wanted_episode_tag = (int(nums[0]), int(nums[1]))
         raw_clean = re.sub(episode_query_match.group(0), " ", raw_clean, flags=re.I)
         query_clean = re.sub(episode_query_match.group(0), " ", query_clean, flags=re.I).strip()
         title_only = re.sub(episode_query_match.group(0), " ", title_only, flags=re.I).strip()
-    elif episode_only_match:
-        wanted_episode_tag = (0, int(episode_only_match.group(1)))
+    elif episode_only_match or bare_episode_number is not None:
+        wanted_episode_number = int(episode_only_match.group(1)) if episode_only_match else bare_episode_number
+        wanted_episode_tag = (0, wanted_episode_number)
         episode_only_query = True
-        raw_clean = re.sub(episode_only_match.group(0), " ", raw_clean, flags=re.I)
-        query_clean = re.sub(episode_only_match.group(0), " ", query_clean, flags=re.I).strip()
-        title_only = re.sub(episode_only_match.group(0), " ", title_only, flags=re.I).strip()
+        if episode_only_match:
+            selected_text = episode_only_match.group(0)
+            raw_clean = re.sub(selected_text, " ", raw_clean, flags=re.I)
+            query_clean = re.sub(selected_text, " ", query_clean, flags=re.I).strip()
+            title_only = re.sub(selected_text, " ", title_only, flags=re.I).strip()
+        else:
+            title_only = re.sub(r"(?:^|\s)\d{1,5}\s*$", "", title_only).strip()
+            query_clean = title_only
+            raw_clean = title_only
     else:
         wanted_episode_tag = None
         episode_only_query = False
@@ -4767,6 +4887,87 @@ async def indexqueue_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+# ── /latest and /setepisode — serial index helpers ──
+async def latest_episode_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Show both newest indexed upload and highest numbered episode for a series."""
+    title = " ".join(context.args).strip()
+    if not title:
+        await update.message.reply_text("Use: /latest TMKOC")
+        return
+    words = [w for w in re.findall(r"\w+", title.lower()) if len(w) > 1]
+    if not words:
+        await update.message.reply_text("Series ka naam do. Example: /latest TMKOC")
+        return
+    where = " AND ".join(["LOWER(clean_title) LIKE ?"] * len(words))
+    params = tuple(f"%{w}%" for w in words)
+    rows = await asyncio.to_thread(
+        _db_grp_fetch,
+        f"SELECT * FROM group_files WHERE {where} AND episode IS NOT NULL AND episode<>'' ORDER BY indexed_at DESC",
+        params,
+    )
+    if not rows:
+        await update.message.reply_text(f"❌ '{title}' ke indexed episodes nahi mile.")
+        return
+    def ep_key(row):
+        m = re.fullmatch(r"S(\d{1,2})E(\d{1,5})", str(row.get("episode") or ""), re.I)
+        return (int(m.group(1)), int(m.group(2))) if m else (-1, -1)
+    newest = max(rows, key=lambda r: float(r.get("indexed_at") or 0))
+    highest = max(rows, key=ep_key)
+    def line(label, row):
+        link = _grp_direct_link(int(row["chat_id"]), int(row["message_id"]))
+        return f"{label}: *{row.get('clean_title','')}* `{row.get('episode','')}`\n[Open indexed file]({link})"
+    msg = f"📺 *{title} — Episode Status*\n\n{line('🆕 Latest indexed upload', newest)}\n\n{line('🔢 Highest episode number', highest)}\n\n_Total matching indexed records: {len(rows)}_"
+    await update.message.reply_text(msg, parse_mode="Markdown", disable_web_page_preview=True)
+
+
+async def set_episode_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Admin correction: /setepisode CHAT_ID MESSAGE_ID SERIES_TITLE SEASON EPISODE"""
+    if not is_admin(update.effective_user.id):
+        await update.message.reply_text("🔒 Admin only.")
+        return
+    args = context.args
+    if len(args) < 5:
+        await update.message.reply_text(
+            "Use: /setepisode CHAT_ID MESSAGE_ID SERIES_TITLE SEASON EPISODE\n"
+            "Example: /setepisode -1004448937834 1234 TMKOC 49 4888\n"
+            "Season 0 = unknown season/specials. This updates the existing index row; no re-indexing."
+        )
+        return
+    try:
+        chat_id, message_id = int(args[0]), int(args[1])
+        season_no, episode_no = int(args[-2]), int(args[-1])
+        title = " ".join(args[2:-2]).strip()
+        if not title or not (0 <= season_no <= 99) or not (0 <= episode_no <= 99999):
+            raise ValueError("invalid title/season/episode")
+    except Exception:
+        await update.message.reply_text("❌ Invalid values. Season 0–99, episode 0–99999.")
+        return
+    tag = f"S{season_no:02d}E{episode_no:04d}"
+    old = await asyncio.to_thread(
+        _db_grp_fetch,
+        "SELECT clean_title, episode FROM group_files WHERE chat_id=? AND message_id=? LIMIT 1",
+        (chat_id, message_id),
+    )
+    if not old:
+        await update.message.reply_text("❌ Is chat_id/message_id ka indexed record nahi mila. Existing index unchanged.")
+        return
+    old_title, old_ep = old[0].get("clean_title"), old[0].get("episode")
+    await asyncio.to_thread(
+        _db_grp_execute,
+        "UPDATE group_files SET clean_title=?, episode=?, content_type='series' WHERE chat_id=? AND message_id=?",
+        (title, tag, chat_id, message_id),
+    )
+    await asyncio.to_thread(
+        _db_grp_execute,
+        "INSERT INTO episode_corrections(chat_id,message_id,old_title,old_episode,new_title,new_episode,changed_by,changed_at) VALUES(?,?,?,?,?,?,?,?)",
+        (chat_id, message_id, old_title, old_ep, title, tag, update.effective_user.id, time.time()),
+    )
+    await update.message.reply_text(
+        f"✅ Episode correction saved.\nTitle: *{title}*\nOld: `{old_ep or 'N/A'}` → New: `{tag}`\nOriginal Telegram message/file preserved; no re-indexing required.",
+        parse_mode="Markdown",
+    )
+
+
 # ── /grpstats — index stats ──
 async def grpstats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
@@ -4844,6 +5045,32 @@ def _grp_file_caption(r: dict, serial_no: int = None, total: int = None) -> str:
     )
 
 
+async def _grp_send_episode_header(context, chat_id, row: dict, previous_key=None):
+    """Add a visible divider when the ordered result moves to another series episode.
+
+    Quality variants for one SxxExxx stay directly under the same divider.
+    Returns the current grouping key so callers can avoid duplicate headers.
+    """
+    title = str(row.get("clean_title") or "Series").strip()
+    episode = str(row.get("episode") or "").upper().strip()
+    match = re.search(r"S0*(\d{1,2})E0*(\d{1,5})", episode)
+    if not match:
+        return previous_key
+    season_no, episode_no = int(match.group(1)), int(match.group(2))
+    key = (title.casefold(), season_no, episode_no)
+    if key == previous_key:
+        return previous_key
+    await context.bot.send_message(
+        chat_id=chat_id,
+        text=(f"📺 *{title.title()}*\n"
+              f"━━━━━━━━━━━━━━━━\n"
+              f"🎬 *Season {season_no} · Episode {episode_no:02d}*\n"
+              f"_Available quality versions below 👇_"),
+        parse_mode="Markdown",
+    )
+    return key
+
+
 async def _grp_send_one_file(context, chat_id, r: dict, serial_no: int = None, total: int = None) -> bool:
     """Send a single indexed file (video or document) to chat_id. Returns True on success."""
     file_id = r.get("file_id", "")
@@ -4887,7 +5114,9 @@ async def _grp_send_all_files(update_or_query_message, context, chat_id, grp_res
     fail_count = 0
     grp_results = _grp_order_results(grp_results)
     total_to_send = len(grp_results)
+    previous_episode_key = None
     for idx, r in enumerate(grp_results, 1):
+        previous_episode_key = await _grp_send_episode_header(context, chat_id, r, previous_episode_key)
         ok = await _grp_send_one_file(context, chat_id, r, serial_no=idx, total=total_to_send)
         if ok:
             sent_count += 1
@@ -4938,7 +5167,9 @@ async def _grp_auto_send_or_confirm(context, chat_id, grp_results, raw_name, sea
         sent_count = fail_count = 0
         grp_results = _grp_order_results(grp_results)
         total_to_send = len(grp_results)
+        previous_episode_key = None
         for idx, r in enumerate(grp_results, 1):
+            previous_episode_key = await _grp_send_episode_header(context, chat_id, r, previous_episode_key)
             ok = await _grp_send_one_file(context, chat_id, r, serial_no=idx, total=total_to_send)
             if ok:
                 sent_count += 1
@@ -4991,7 +5222,9 @@ async def _grp_offer_confirmation(context, chat_id, grp_results, raw_name, searc
     grp_results = _grp_order_results(grp_results)
     sample    = grp_results[:3]
     remaining = grp_results[3:]
+    previous_episode_key = None
     for idx, r in enumerate(sample, 1):
+        previous_episode_key = await _grp_send_episode_header(context, chat_id, r, previous_episode_key)
         await _grp_send_one_file(context, chat_id, r, serial_no=idx, total=len(grp_results))
         await asyncio.sleep(0.3)
 
@@ -5406,9 +5639,50 @@ def _grp_fallback_markup(context, title: str) -> InlineKeyboardMarkup:
             registry.pop(token, None)
     token = uuid.uuid4().hex[:12]
     registry[token] = {"title": str(title)[:160], "created_at": now}
-    return InlineKeyboardMarkup([[InlineKeyboardButton(
-        "🌐 Try 6 Server Links", callback_data=f"gfb_{token}"
-    )]])
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🆕 Latest Episode", callback_data=f"gfl_{token}")],
+        [InlineKeyboardButton("🌐 Try 6 Server Links", callback_data=f"gfb_{token}")],
+    ])
+
+
+async def grp_latest_button_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    token = query.data.replace("gfl_", "", 1)
+    item = context.bot_data.get("grp_fallback_queries", {}).get(token)
+    if not item or time.time() - float(item.get("created_at", 0)) > 6 * 3600:
+        await query.message.reply_text("⌛ Button expire ho gaya. Series ka naam dobara search karo ya /latest SERIES use karo.")
+        return
+    title = item.get("title", "")
+    words = [w for w in re.findall(r"\w+", title.lower()) if len(w) > 1]
+    if not words:
+        await query.message.reply_text("Series title identify nahi hua. /latest SERIES use karo.")
+        return
+    where = " AND ".join(["LOWER(clean_title) LIKE ?"] * len(words))
+    rows = await asyncio.to_thread(
+        _db_grp_fetch,
+        f"SELECT * FROM group_files WHERE {where} AND episode IS NOT NULL AND episode<>'' ORDER BY indexed_at DESC",
+        tuple(f"%{w}%" for w in words),
+    )
+    if not rows:
+        await query.message.reply_text(f"❌ {title} ke episodes index mein nahi mile.")
+        return
+    def key(r):
+        m = re.fullmatch(r"S(\d{1,2})E(\d{1,5})", str(r.get("episode") or ""), re.I)
+        return (int(m.group(1)), int(m.group(2))) if m else (-1, -1)
+    newest = max(rows, key=lambda r: float(r.get("indexed_at") or 0))
+    highest = max(rows, key=key)
+    def link(r):
+        return _grp_direct_link(int(r["chat_id"]), int(r["message_id"]))
+    await query.message.reply_text(
+        f"📺 *{title.title()} — Latest Episode*\n\n"
+        f"🆕 Latest indexed: `{newest.get('episode') or 'N/A'}`\n"
+        f"[Open latest indexed file]({link(newest)})\n\n"
+        f"🔢 Highest episode number: `{highest.get('episode') or 'N/A'}`\n"
+        f"[Open highest episode file]({link(highest)})\n\n"
+        f"_Indexed records matched: {len(rows)}_",
+        parse_mode="Markdown", disable_web_page_preview=True,
+    )
 
 
 # ── Callback: user tapped "🎬 Direct Video ⚡" on the poster card ──
@@ -8196,6 +8470,7 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "🧪 /indexaudit — Read-only per-source database health report\n"
         "🩺 /sourcehealth — Check source access/health\n"
         "🧩 /missingepisodes <series> — Possible indexed episode gaps\n"
+        "🆕 /latest <series> — Latest indexed + highest episode\n"
         "🤖 /insights     — AI-generated usage insights\n"
         "📡 /checkservers — Manual server health check\n"
         "📊 /serverstats  — Uptime stats\n"
@@ -8223,6 +8498,8 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "`/scanfile` — disabled (new uploads auto-index)\n"
         "`/grptitles` — group titles list\n"
         "`/grpstats` — group/index stats\n"
+        "`/latest <series>` — latest indexed + highest episode\n"
+        "`/setepisode CHAT_ID MSG_ID TITLE SEASON EP` — admin episode correction\n"
         "`/indexdashboard` — live index dashboard + queue\n"
         "`/duplicate <title>` — single title/episode duplicate check\n"
         "`/duplicates` — full duplicate audit + inline review buttons\n"
@@ -9046,6 +9323,8 @@ async def grptitles_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
 
 
+application.add_handler(CommandHandler("latest",        latest_episode_cmd))
+application.add_handler(CommandHandler("setepisode",     set_episode_cmd))
 application.add_handler(CommandHandler("grpstats",      grpstats_cmd))
 application.add_handler(CommandHandler("grptitles",     grptitles_cmd))
 application.add_handler(CommandHandler("clrindex",      clrindex_cmd))
@@ -9121,6 +9400,7 @@ application.add_handler(CallbackQueryHandler(dorat_cb,       pattern="^dorat_"))
 application.add_handler(CallbackQueryHandler(grp_fallback_cb, pattern="^gfb_"))
 
 # ── Group sample confirm/wrong callbacks ──
+application.add_handler(CallbackQueryHandler(grp_latest_button_cb, pattern="^gfl_"))
 application.add_handler(CallbackQueryHandler(grp_confirm_yes_cb, pattern="^grp_confirm_yes$"))
 application.add_handler(CallbackQueryHandler(grp_confirm_no_cb,  pattern="^grp_confirm_no$"))
 

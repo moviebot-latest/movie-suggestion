@@ -19,7 +19,7 @@
 | `GROQ_API` | Optional | Groq API key for AI title cleanup, typo correction and AI features |
 | `GROQ_MODEL` | Optional | Groq model override; default is `openai/gpt-oss-20b` |
 | `TMDB_API` | Optional | TMDB API key for movie/series metadata |
-| `OMDB_API` | Optional | OMDb API key for movie metadata |
+| `OMDB_API` | Optional | OMDb API key for movie metadata and IMDb-backed TV season episode-count cross-checks |
 | `TURSO_DATABASE_URL` | Required | Original Turso/libsql database URL. |
 | `TURSO_AUTH_TOKEN` | Required | Turso authentication token. Keep it private. |
 | Server URLs | Bot-managed | Admins update Server 1–6 with `/servers` or Admin Panel → Manage Servers. Settings are saved in Turso and survive Render restarts/redeploys. Render `SERVER_S*_URL` variables are ignored. |
@@ -36,6 +36,10 @@ Default source IDs (used only when `GROUP_IDS` is not set):
 - With `AUTO_INDEX_ALL_GROUPS=0` (default), only configured `GROUP_IDS` and sources added using `/addsource` are indexed. Set `AUTO_INDEX_ALL_GROUPS=1` to index supported media from every group/channel where the bot receives updates. Use `/stopgroup CHAT_ID` to pause a source.
 - `/sourcecheck CHAT_ID` checks bot membership/admin status, auto-index setting, pause state, and indexed count for a source.
 - `/grpstats` reports each group separately. The database keys every record by `(chat_id, message_id)`.
+- `/latest TMKOC` reports the most recently indexed upload and the highest numbered episode separately; each entry links to its original indexed Telegram message.
+- Users can tap **Latest Episode** on the group-index completion keyboard. It uses the title from that search and reports both latest-indexed and highest-numbered episode.
+- Admin-only correction: `/setepisode CHAT_ID MESSAGE_ID SERIES_TITLE SEASON EPISODE` updates the existing row in place and records an audit entry. It does not re-index, copy, or delete the original source message. Example: `/setepisode -1004448937834 1234 TMKOC 49 4888`.
+- A bare trailing number after a series title (for example `TMKOC 4888`) is treated as an exact episode number. `Episode 4888` and `S49E4888` remain supported.
 - Each newly indexed upload sends the admin a `NEW FILE FOUND` notice with group, message ID, title, episode, quality and time.
 - Season-pack names such as `Panchayat S5` / `Panchayat Season 5` are normalized to the show title and tagged as season 5.
 - Historical backfill is intentionally disabled. The bot does not forward, copy, or re-upload old source messages.
@@ -121,3 +125,6 @@ Run offline regression tests with `python -m unittest discover -s tests -v`.
 - On startup, the saved bot configuration is authoritative. Render `SERVER_S1_URL` … `SERVER_S6_URL` variables do not override it.
 - **Reset Default** restores the bundled defaults and saves that reset to Turso.
 - Keep `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN` configured for Turso; without a persistent database, local fallback files are not durable on Render.
+
+### Series catalogue and episode matching (v13.1.4)
+Series metadata and season/episode lists are read from TMDB. Regular season totals are shown separately from Season 0 Specials/Bonus. If TMDB supplies an IMDb external ID, the series card includes an IMDb reference link. When `OMDB_API` is configured, selected regular seasons also compare the OMDb/IMDb episode count with TMDB. Telegram availability is checked against existing Turso `group_files` records using canonical and original series-title tokens, exact season/episode tags, and quality variants. Bonus/Special/Extra/OVA/BTS/Reunion/Aftershow/Behind-the-Scenes numbered files are parsed into Season 0. These changes do not delete or rebuild existing indexed records.

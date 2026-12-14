@@ -1,3 +1,18 @@
+## v13.1.6 — Filename parsing fixes for serials and movies
+- Fixed Indian filename pattern `S01 Episode-03` (including hyphen/underscore/dot separators) so it is indexed as `S01E0003` instead of losing its episode number.
+- Improved release-metadata cleanup for `Dual Audio`, `Web Series`, `UnCut South Movie`, channel-quality labels and audio bitrates while retaining the actual movie/show title.
+- Added regression tests using the exact Dark S01 Episode-03 and Scene (2026) filename patterns supplied by the user.
+- This is a parser/search-metadata fix; existing index rows are not retroactively rewritten. Newly indexed files use the corrected parser. Existing rows need a safe metadata repair/re-index of metadata only if they were already stored with a blank/wrong episode tag.
+
+## v13.1.4 — Complete series lookup improvements
+- Series lookup now uses multiple meaningful title tokens plus TMDB original-title aliases, reducing false matches and missed existing index records.
+- Exact season/episode search is filtered in the database before result limits, preserving older episodes in long-running serials; legacy zero-padded tags are normalized.
+- Episode results retain all available quality/language variants and sort highest quality first.
+- Regular seasons and TMDB Season 0 Specials/Bonus are counted separately; season-pack `E0000` tags are not counted as individual episodes.
+- Added numbered Bonus, Special, Extra, OVA/OAV, BTS, Reunion, Aftershow and Behind-the-Scenes parsing into Season 0.
+- Series cards include IMDb reference links where available. If `OMDB_API` is configured, selected regular seasons compare IMDb/OMDb episode counts with TMDB.
+- No indexed source records are deleted, modified, or re-indexed by these changes.
+
 ## v13.1.2 — Restore Turso-only storage
 - Removed Neon/PostgreSQL selection and psycopg dependency.
 - Turso/libsql is now the exclusive persistent backend for the entire bot.
@@ -231,3 +246,17 @@
 - Only delivered video copies receive the 29-minute warning / 30-minute deletion schedule. Source-group messages are not deleted.
 - Render `SERVER_S1_URL` through `SERVER_S6_URL` values now override older saved URLs after every restart/redeploy; admin-saved URLs remain active when no environment override is configured.
 - Added offline regression tests for PostgreSQL SQL translation, media classification, long episode numbers and server URL precedence. Live Neon and Telegram tests still require the deployment environment.
+
+## v13.1.4 — Series & Episode Matching Improvements
+- Strengthened series index matching to use all meaningful title tokens and TMDB original-title aliases instead of relying on a single longest word.
+- Exact season/episode lookups normalize legacy zero-padding, retain all quality/language variants, and order best quality first.
+- Season 0 is treated as Specials/Bonus separately from regular season and episode totals; season-pack E0000 tags are not counted as individual episodes.
+- Added parsing for Bonus, Special, Extra, OVA/OAV, BTS, Reunion, Aftershow, and Behind-the-Scenes numbered extras.
+- Series card separates regular episode totals from TMDB Specials/Bonus totals and exposes an IMDb reference when TMDB supplies an IMDb ID. When `OMDB_API` is configured, each regular season also gets an optional IMDb/OMDb episode-count cross-check against TMDB.
+- No group index rows are deleted, rewritten, or re-indexed by these changes.
+
+## v13.1.5 — Exact serial episode workflow
+- Added exact bare-number episode search (`TMKOC 4888`) in addition to `Episode 4888` and `SxxExxxxx` selectors.
+- Added `/latest <series>` and a Latest Episode inline button. Both distinguish newest indexed upload from highest episode number and link to the original source message.
+- Added admin-only `/setepisode CHAT_ID MESSAGE_ID TITLE SEASON EPISODE` correction with a persistent audit trail; updates the existing Turso index row without re-indexing or touching source media.
+- Added the new commands to help and README.
