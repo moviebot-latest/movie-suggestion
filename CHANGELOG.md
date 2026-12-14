@@ -1,3 +1,11 @@
+## v13.1.1 — Bot-managed persistent server URLs
+
+- Added `/servers` as a direct admin shortcut to the existing in-bot Server Manager.
+- Server URL and display-name edits are validated and saved together to the persistent `servers` JSON record in Neon PostgreSQL.
+- Bot-saved server URLs now remain authoritative after Render restarts/redeploys; `SERVER_S1_URL` … `SERVER_S6_URL` environment variables no longer override admin changes.
+- Reset Default and approved Healer URL changes also use the same validated persistent save path.
+- Admin receives an error instead of a false success message if the persistent save fails.
+
 ## v12.9.1 – Duplicate video preview
 - Added an admin-only 🎬 Preview Videos button to each duplicate candidate.
 - Clicking it copies up to 10 indexed source messages to the admin chat with source group/message IDs and quality/language metadata, enabling manual comparison before marking Reviewed.
@@ -206,3 +214,13 @@
 - Added read-only `/duplicateai` candidate review using Groq when configured, with strict episode/known-variant gates and no automatic approvals/deletions.
 - Approve/Reject/Reviewed cards display the result and schedule deletion after 10 seconds; Pending cards remain.
 - Added offline regression tests for duplicate keys, variant separation, and migration presence.
+
+
+## v13.1.0 — Neon and media reliability update
+- Added Neon PostgreSQL support through Render `DATABASE_URL`; PostgreSQL takes priority over legacy Turso configuration.
+- Added a compatibility layer for the existing SQLite-style queries, including placeholders, conflict handling, schema auto-increment, schema introspection and duplicate-audit aggregation.
+- Added `psycopg[binary]` to deployment requirements.
+- Added support for more video, audio, image, archive and document extensions; photo, animation, voice and video-note uploads without captions receive a neutral media label rather than being dropped.
+- Only delivered video copies receive the 29-minute warning / 30-minute deletion schedule. Source-group messages are not deleted.
+- Render `SERVER_S1_URL` through `SERVER_S6_URL` values now override older saved URLs after every restart/redeploy; admin-saved URLs remain active when no environment override is configured.
+- Added offline regression tests for PostgreSQL SQL translation, media classification, long episode numbers and server URL precedence. Live Neon and Telegram tests still require the deployment environment.

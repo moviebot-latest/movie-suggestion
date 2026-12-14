@@ -6,3 +6,4 @@ requests
 beautifulsoup4
 groq
 libsql
+psycopg[binary]==3.2.6

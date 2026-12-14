@@ -116,76 +116,269 @@ if GROQ_API:
 #                      PERSISTENT STORAGE
 # ═══════════════════════════════════════════════════════════════════
 
-# ── Turso (persistent SQLite) — optional, falls back to local files ──
-# Render's free tier has ephemeral disk: local .json/.db files get wiped
-# on every restart/redeploy. If TURSO_DATABASE_URL + TURSO_AUTH_TOKEN are
-# set, EVERYTHING below (all the JSON stores, plus the healer and group
-# index SQLite DBs further down) is kept in Turso instead — same
-# key/value shape, just persisted remotely. If Turso isn't configured (or
-# the libsql package isn't installed), everything falls back to local
-# files exactly as before — this can never make things worse than the
-# pre-Turso behavior, only better once it's set up.
+# ── Persistent database backends: Neon PostgreSQL first, Turso second ──
+# Render/Neon deployments set DATABASE_URL.  Older deployments may still
+# use Turso's libsql URL + token.  Local SQLite is retained only as a
+# development fallback when neither remote database is configured.
+DATABASE_URL = (os.getenv("DATABASE_URL") or "").strip()
 TURSO_DATABASE_URL = os.getenv("TURSO_DATABASE_URL")
-TURSO_AUTH_TOKEN   = os.getenv("TURSO_AUTH_TOKEN")
-_TURSO_ENABLED = bool(TURSO_DATABASE_URL and TURSO_AUTH_TOKEN)
-if _TURSO_ENABLED:
+TURSO_AUTH_TOKEN = os.getenv("TURSO_AUTH_TOKEN")
+_POSTGRES_ENABLED = bool(DATABASE_URL)
+_TURSO_ENABLED = bool(TURSO_DATABASE_URL and TURSO_AUTH_TOKEN) and not _POSTGRES_ENABLED
+_REMOTE_DB_ENABLED = _POSTGRES_ENABLED or _TURSO_ENABLED
+
+if _POSTGRES_ENABLED:
+    try:
+        import psycopg
+    except ImportError as exc:
+        raise RuntimeError(
+            "DATABASE_URL is configured for Neon PostgreSQL, but psycopg is missing. "
+            "Install project requirements before starting the bot."
+        ) from exc
+elif _TURSO_ENABLED:
     try:
         import libsql
-    except ImportError:
-        print("⚠️ TURSO_DATABASE_URL is set but the 'libsql' package isn't "
-              "installed (pip install libsql) — falling back to local "
-              "files for now. Data will NOT persist across redeploys "
-              "until this is fixed.")
-        _TURSO_ENABLED = False
-if not _TURSO_ENABLED:
-    print("⚠️ PERSISTENCE WARNING: Turso is not active; SQLite/JSON use local disk and may be lost on Render restart/redeploy. Configure TURSO_DATABASE_URL and TURSO_AUTH_TOKEN for persistent storage.")
+    except ImportError as exc:
+        raise RuntimeError(
+            "TURSO_DATABASE_URL is configured but libsql is missing. "
+            "Install project requirements before starting the bot."
+        ) from exc
+
+if not _REMOTE_DB_ENABLED:
+    print("⚠️ PERSISTENCE WARNING: DATABASE_URL/Turso are not active; local SQLite/JSON data may be lost on Render restart/redeploy.")
+elif _POSTGRES_ENABLED:
+    print("✅ Persistent storage: Neon/PostgreSQL DATABASE_URL enabled.")
+else:
+    print("✅ Persistent storage: Turso/libsql enabled.")
 
 _turso_local = threading.local()
+_postgres_local = threading.local()
+
 
 def _get_turso_conn():
-    """Thread-local Turso connection reuse. A single globally-shared
-    connection was tried and reverted — SQLite/libsql connections can't be
-    used from a different thread than the one that created them, and every
-    DB call in this bot runs via asyncio.to_thread on a worker thread, so
-    a shared connection raised sqlite3.ProgrammingError on first use from
-    a different thread, and — worse — left a lock permanently held since
-    nothing ever reached .close() to release it. Thread-local storage
-    avoids the cross-thread error entirely (each thread only ever touches
-    its own connection), while still saving reconnect cost across the
-    many calls that land on the same pooled worker thread."""
+    """Return a thread-local Turso connection."""
     conn = getattr(_turso_local, "conn", None)
     if conn is None:
         conn = libsql.connect(database=TURSO_DATABASE_URL, auth_token=TURSO_AUTH_TOKEN)
         _turso_local.conn = conn
     return conn
 
+
+def _get_postgres_conn():
+    """Return a thread-local Neon PostgreSQL connection with TLS required."""
+    conn = getattr(_postgres_local, "conn", None)
+    if conn is None or getattr(conn, "closed", False):
+        conn = psycopg.connect(DATABASE_URL, sslmode="require", connect_timeout=15)
+        _postgres_local.conn = conn
+    return conn
+
+
 class _TursoConnWrapper:
-    """Thin wrapper so callers' con.close() doesn't actually close the
-    thread-local connection. sqlite3.Connection.close (and almost
-    certainly libsql's) is a read-only slot on a C-extension type —
-    trying to monkey-patch it directly raises AttributeError on every
-    single call. Wrapping in a plain Python object sidesteps that: this
-    class's own .close is a normal, fully overridable method."""
+    """Keep the thread-local libsql connection alive across call-site close()."""
     def __init__(self, real_conn):
         self._real = real_conn
     def __getattr__(self, name):
         return getattr(self._real, name)
     def close(self):
-        pass  # thread-local connection stays alive for this thread's next call
+        pass
+
+
+class _PGCursorWrapper:
+    """Expose psycopg cursors using the tuple/description shape used by sqlite3."""
+    def __init__(self, cursor, description=None, rows=None):
+        self._cursor = cursor
+        self._description = description
+        self._rows = rows
+        self._position = 0
+    @property
+    def description(self):
+        if self._description is not None:
+            return self._description
+        desc = self._cursor.description
+        return [(col.name,) for col in desc] if desc else None
+    @property
+    def rowcount(self):
+        return self._cursor.rowcount if self._cursor is not None else len(self._rows or [])
+    def fetchone(self):
+        if self._rows is not None:
+            if self._position >= len(self._rows):
+                return None
+            row = self._rows[self._position]
+            self._position += 1
+            return row
+        return self._cursor.fetchone()
+    def fetchall(self):
+        if self._rows is not None:
+            rows = self._rows[self._position:]
+            self._position = len(self._rows)
+            return rows
+        return self._cursor.fetchall()
+
+
+class _PGCursorProxy:
+    """Cursor facade for the few legacy call sites that call con.cursor()."""
+    def __init__(self, connection):
+        self._connection = connection
+        self._cursor = None
+    def execute(self, query, params=()):
+        self._cursor = self._connection.execute(query, params)
+        return self
+    @property
+    def rowcount(self):
+        return self._cursor.rowcount if self._cursor else -1
+    @property
+    def description(self):
+        return self._cursor.description if self._cursor else None
+    def fetchone(self):
+        return self._cursor.fetchone() if self._cursor else None
+    def fetchall(self):
+        return self._cursor.fetchall() if self._cursor else []
+
+
+class _PostgresConnWrapper:
+    """Small SQLite-SQL compatibility layer for the bot's existing DB calls.
+
+    It translates positional placeholders, SQLite INSERT conflict syntax,
+    AUTOINCREMENT DDL and PRAGMA table_info. The actual data lives in Neon.
+    """
+    _PRIMARY_KEYS = {
+        "transient_message_expiries": ("chat_id", "message_id"),
+        "delivered_video_expiries": ("chat_id", "message_id"),
+    }
+
+    def __init__(self, real_conn):
+        self._real = real_conn
+
+    @staticmethod
+    def _translate(query):
+        sql = str(query).strip()
+        pragma = re.match(r"PRAGMA\s+table_info\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)\s*;?$", sql, re.I)
+        if pragma:
+            return ("__PRAGMA_TABLE_INFO__", pragma.group(1))
+
+        sql = re.sub(r"INTEGER\s+PRIMARY\s+KEY\s+AUTOINCREMENT", "BIGSERIAL PRIMARY KEY", sql, flags=re.I)
+        # SQLite GROUP_CONCAT is PostgreSQL STRING_AGG; cast numeric chat/message
+        # identifiers explicitly because PostgreSQL does not concatenate bigint
+        # with text implicitly.
+        sql = re.sub(
+            r"GROUP_CONCAT\(\s*chat_id\s*\|\|\s*':'\s*\|\|\s*message_id\s*,\s*', '\s*\)",
+            "STRING_AGG(chat_id::text || ':' || message_id::text, ', ')",
+            sql, flags=re.I,
+        )
+        replace_match = re.match(
+            r"INSERT\s+OR\s+REPLACE\s+INTO\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]+)\)\s*(VALUES\s*\(.*\))\s*;?$",
+            sql, re.I | re.S,
+        )
+        if replace_match:
+            table, col_text, values_part = replace_match.groups()
+            columns = [c.strip().strip('"`') for c in col_text.split(",")]
+            keys = _PostgresConnWrapper._PRIMARY_KEYS.get(table.lower())
+            if not keys:
+                raise RuntimeError(f"No safe PostgreSQL conflict key configured for INSERT OR REPLACE table {table}")
+            updates = [c for c in columns if c not in keys]
+            if table.lower() == "delivered_video_expiries":
+                # SQLite REPLACE would recreate omitted retry columns at their
+                # defaults. Preserve that behavior when a delivery is rescheduled.
+                updates.extend([
+                    "warning_attempts=0", "delete_attempts=0",
+                    "warning_next_retry_at=0", "delete_next_retry_at=0",
+                    "last_error=NULL",
+                ])
+            if not updates:
+                conflict = f" ON CONFLICT ({', '.join(keys)}) DO NOTHING"
+            else:
+                assignments = [
+                    (f"{c}=EXCLUDED.{c}" if "=" not in c else c)
+                    for c in updates
+                ]
+                conflict = f" ON CONFLICT ({', '.join(keys)}) DO UPDATE SET " + ", ".join(assignments)
+            sql = f"INSERT INTO {table} ({col_text}) {values_part}{conflict}"
+        else:
+            ignored = bool(re.match(r"INSERT\s+OR\s+IGNORE\s+INTO\s+", sql, re.I))
+            if ignored:
+                sql = re.sub(r"^INSERT\s+OR\s+IGNORE\s+INTO\s+", "INSERT INTO ", sql, count=1, flags=re.I)
+                sql = sql.rstrip().rstrip(";") + " ON CONFLICT DO NOTHING"
+        # All existing query parameters are positional SQLite-style question marks.
+        sql = sql.replace("?", "%s")
+        return (sql, None)
+
+    def execute(self, query, params=()):
+        translated, table = self._translate(query)
+        if translated == "__PRAGMA_TABLE_INFO__":
+            cur = self._real.cursor()
+            cur.execute(
+                "SELECT c.ordinal_position - 1, c.column_name, c.data_type, "
+                "CASE WHEN c.is_nullable='NO' THEN 1 ELSE 0 END, c.column_default, "
+                "CASE WHEN EXISTS (SELECT 1 FROM information_schema.table_constraints tc "
+                "JOIN information_schema.key_column_usage kcu "
+                "ON tc.constraint_name=kcu.constraint_name AND tc.table_schema=kcu.table_schema "
+                "WHERE tc.constraint_type='PRIMARY KEY' AND tc.table_schema=current_schema() "
+                "AND tc.table_name=c.table_name AND kcu.column_name=c.column_name) THEN 1 ELSE 0 END "
+                "FROM information_schema.columns c WHERE c.table_schema=current_schema() "
+                "AND c.table_name=%s ORDER BY c.ordinal_position",
+                (table,),
+            )
+            return _PGCursorWrapper(cur)
+        cur = self._real.cursor()
+        try:
+            cur.execute(translated, params or ())
+        except Exception:
+            # A failed PostgreSQL statement aborts the current transaction.
+            # Roll it back here so one bad row/query cannot poison this worker's
+            # thread-local connection for every later bot operation.
+            try:
+                self._real.rollback()
+            except Exception:
+                pass
+            raise
+        return _PGCursorWrapper(cur)
+
+    def executescript(self, script):
+        # These schema scripts contain ordinary CREATE TABLE/INDEX statements;
+        # there are no procedural blocks or semicolons inside string literals.
+        last = None
+        try:
+            for statement in str(script).split(";"):
+                if statement.strip():
+                    last = self.execute(statement)
+            return last
+        except Exception:
+            try:
+                self._real.rollback()
+            except Exception:
+                pass
+            raise
+
+    def cursor(self):
+        return _PGCursorProxy(self)
+    def commit(self):
+        self._real.commit()
+    def rollback(self):
+        self._real.rollback()
+    def close(self):
+        # End any read transaction, then retain the thread-local connection.
+        try:
+            self._real.commit()
+        except Exception:
+            try:
+                self._real.rollback()
+            except Exception:
+                pass
+
 
 def _sqlite_connect(local_file: str):
-    """DB-API connection: Turso (thread-locally reused) if configured,
-    else the local file. Existing call sites
-    (`con = _sqlite_connect(...); ...; con.close()`) work unchanged."""
+    """Return the configured persistent backend with the legacy DB-API shape."""
+    if _POSTGRES_ENABLED:
+        return _PostgresConnWrapper(_get_postgres_conn())
     if _TURSO_ENABLED:
         return _TursoConnWrapper(_get_turso_conn())
     return sqlite3.connect(local_file)
 
 _json_store_lock = threading.Lock()
-JSON_STORE_FILE = "json_store.db"  # only relevant as a Turso table name holder
+JSON_STORE_FILE = "json_store.db"  # logical remote JSON settings table name
 
 def _json_store_init():
-    if not _TURSO_ENABLED:
+    if not _REMOTE_DB_ENABLED:
         return
     with _json_store_lock:
         con = _sqlite_connect(JSON_STORE_FILE)
@@ -219,18 +412,21 @@ FILES = {
     "_group_state": "_group_state.json",
 }
 
+# Server URLs are managed inside Telegram and persisted in Neon PostgreSQL.
+# Keep these as first-run/reset defaults only; Render SERVER_S*_URL variables
+# intentionally do not override admin changes.
 DEFAULT_SERVERS = {
-    "s1": {"name": "HdHub4u",     "url": os.getenv("SERVER_S1_URL", "https://new6.hdhub4u.fo/search.html?q=")},
-    "s2": {"name": "123Mkv",      "url": os.getenv("SERVER_S2_URL", "https://123mkv.stream/?s=")},
-    "s3": {"name": "MkvCinemas",  "url": os.getenv("SERVER_S3_URL", "https://mkvcinemas.sb/?s=")},
-    "s4": {"name": "WorldFree4u", "url": os.getenv("SERVER_S4_URL", "https://worldfree4u.earth/?s=")},
-    "s5": {"name": "Bolly4u",     "url": os.getenv("SERVER_S5_URL", "https://bolly4u.camera/?s=")},
-    "s6": {"name": "FilmyZilla",  "url": os.getenv("SERVER_S6_URL", "https://1filmyfly.mov/site-1.html?to-search=")},
+    "s1": {"name": "HdHub4u",     "url": "https://new6.hdhub4u.fo/search.html?q="},
+    "s2": {"name": "123Mkv",      "url": "https://123mkv.stream/?s="},
+    "s3": {"name": "MkvCinemas",  "url": "https://mkvcinemas.sb/?s="},
+    "s4": {"name": "WorldFree4u", "url": "https://worldfree4u.earth/?s="},
+    "s5": {"name": "Bolly4u",     "url": "https://bolly4u.camera/?s="},
+    "s6": {"name": "FilmyZilla",  "url": "https://1filmyfly.mov/site-1.html?to-search="},
 }
 
 def load_json(key, default=None):
     if default is None: default = {}
-    if _TURSO_ENABLED:
+    if _REMOTE_DB_ENABLED:
         try:
             with _json_store_lock:
                 con = _sqlite_connect(JSON_STORE_FILE)
@@ -242,7 +438,7 @@ def load_json(key, default=None):
             if row and row[0]:
                 return json.loads(row[0])
         except Exception as e:
-            print(f"⚠️ load_json (Turso) error [{key}]: {e}")
+            print(f"⚠️ load_json (remote DB) error [{key}]: {e}")
         save_json(key, default)
         return default.copy() if isinstance(default, dict) else default
 
@@ -256,7 +452,8 @@ def load_json(key, default=None):
     return default.copy() if isinstance(default, dict) else default
 
 def save_json(key, data):
-    if _TURSO_ENABLED:
+    """Persist a JSON document; return success so critical settings can verify saves."""
+    if _REMOTE_DB_ENABLED:
         try:
             with _json_store_lock:
                 con = _sqlite_connect(JSON_STORE_FILE)
@@ -269,17 +466,55 @@ def save_json(key, data):
                     con.commit()
                 finally:
                     con.close()
-            return
+            return True
         except Exception as e:
-            print(f"⚠️ save_json (Turso) error [{key}]: {e}")
-            return
-    with open(FILES[key], "w") as f: json.dump(data, f, indent=2)
+            print(f"⚠️ save_json (remote DB) error [{key}]: {e}")
+            return False
+    try:
+        with open(FILES[key], "w") as f:
+            json.dump(data, f, indent=2)
+        return True
+    except Exception as e:
+        print(f"⚠️ save_json error [{key}]: {e}")
+        return False
 
 def load_servers():
+    """Load bot-managed server settings from persistent storage.
+
+    Neon/PostgreSQL is authoritative when configured. Render environment
+    variables are deliberately ignored for server URLs so admin edits made
+    in Telegram survive restarts and redeploys.
+    """
     data = load_json("servers", {k: v.copy() for k, v in DEFAULT_SERVERS.items()})
-    for k, v in DEFAULT_SERVERS.items():
-        if k not in data: data[k] = v.copy()
+    if not isinstance(data, dict):
+        data = {}
+    for key, default in DEFAULT_SERVERS.items():
+        current = data.get(key)
+        if not isinstance(current, dict):
+            current = default.copy()
+        else:
+            current = {**default, **current}
+        current["name"] = str(current.get("name") or default["name"]).strip()[:40]
+        current["url"] = str(current.get("url") or default["url"]).strip()
+        data[key] = current
     return data
+
+def save_servers(data):
+    """Save all six server records as one persistent JSON-store update."""
+    normalized = {}
+    for key, default in DEFAULT_SERVERS.items():
+        item = data.get(key, default)
+        if not isinstance(item, dict):
+            item = default
+        name = str(item.get("name") or default["name"]).strip()[:40]
+        url = str(item.get("url") or "").strip()
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ValueError(f"Invalid URL for {key.upper()}")
+        normalized[key] = {"name": name, "url": url}
+    if not save_json("servers", normalized):
+        raise RuntimeError("Server settings could not be saved to persistent database")
+    return normalized
 
 bot_servers = load_servers()
 
@@ -2878,10 +3113,8 @@ except NameError:
 HEALER_DB_FILE = "healer_v6.db"
 _healer_db_lock = threading.Lock()
 
-# Turso connection setup (_sqlite_connect, _TURSO_ENABLED) lives near the
-# top of the file, before FILES/load_json/save_json — those run at
-# module-import time (bot_servers = load_servers()) so the connection
-# helper has to exist before this point too. Reused here unchanged.
+# Persistent DB setup (_sqlite_connect) lives near the top of the file, before
+# FILES/load_json/save_json — those run at module-import time. Reuse it here.
 
 # Module-level healer instance, set by post_init() once the bot starts.
 try:
@@ -3987,7 +4220,7 @@ _RE_JUNK     = re.compile(
 def _parse_caption(caption: str) -> dict:
     """Parse messy movie/TV filenames; preserve season and long episode numbers."""
     text = re.sub(r"[._]+", " ", str(caption or ""))
-    text = re.sub(r"\.(mkv|mp4|m4v|avi|mov|ts|webm|mpeg|mpg|3gp|flv)$", "", text, flags=re.I)
+    text = re.sub(r"\.(mkv|mp4|m4v|avi|mov|ts|webm|mpeg|mpg|3gp|flv|m2ts|mts|vob|wmv|ogv|mp3|m4a|aac|wav|flac|ogg|opus|wma|amr|aiff|alac|mid|midi|pdf|txt|rtf|odt|docx?|xlsx?|pptx?|epub|apk|csv|json|xml|zip|rar|7z|tar|gz|bz2|xz|tgz|jpe?g|png|webp|gif|bmp|tiff?|heic|heif|svg)$", "", text, flags=re.I)
     quality_m = _RE_QUALITY.search(text)
     lang_m = _RE_LANG.search(text)
     year_m = _RE_YEAR.search(text)
@@ -4108,18 +4341,45 @@ async def _ai_clean_title(raw_title: str) -> str:
     return raw_title
 
 
-# Only index real video uploads; avoid PDFs, ZIPs and unrelated documents.
-_VIDEO_EXTENSIONS = {".mkv", ".mp4", ".m4v", ".avi", ".mov", ".webm", ".ts", ".mpeg", ".mpg", ".3gp", ".flv"}
+# Media indexing supports common video, audio, document and image uploads.
+_VIDEO_EXTENSIONS = {".mkv", ".mp4", ".m4v", ".avi", ".mov", ".webm", ".ts", ".mpeg", ".mpg", ".3gp", ".flv", ".m2ts", ".mts", ".vob", ".wmv", ".ogv"}
+_AUDIO_EXTENSIONS = {".mp3", ".m4a", ".aac", ".wav", ".flac", ".ogg", ".opus", ".wma", ".amr", ".aiff", ".alac", ".mid", ".midi"}
+_ARCHIVE_EXTENSIONS = {".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz", ".tgz"}
+_DOCUMENT_EXTENSIONS = {".pdf", ".txt", ".rtf", ".odt", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".epub", ".apk", ".csv", ".json", ".xml"}
+_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tif", ".tiff", ".heic", ".heif", ".svg"}
+
+def _message_media(message):
+    """Return (Telegram file object, media kind) for supported message media."""
+    for attr, kind in (("video", "video"), ("animation", "animation"),
+                       ("audio", "audio"), ("voice", "voice"),
+                       ("video_note", "video_note")):
+        obj = getattr(message, attr, None)
+        if obj:
+            return obj, kind
+    photos = getattr(message, "photo", None)
+    if photos:
+        return photos[-1], "photo"
+    document = getattr(message, "document", None)
+    if document:
+        mime = str(getattr(document, "mime_type", "") or "").lower()
+        name = str(getattr(document, "file_name", "") or "").lower()
+        ext = os.path.splitext(name)[1]
+        if mime.startswith("video/") or ext in _VIDEO_EXTENSIONS:
+            return document, "video_document"
+        if mime.startswith("audio/") or ext in _AUDIO_EXTENSIONS:
+            return document, "audio_document"
+        if mime.startswith("image/") or ext in _IMAGE_EXTENSIONS:
+            return document, "image_document"
+        if ext in _ARCHIVE_EXTENSIONS:
+            return document, "archive"
+        if mime.startswith("application/") or ext in _DOCUMENT_EXTENSIONS or mime.startswith("text/"):
+            return document, "document"
+        return document, "document"
+    return None, None
 
 def _is_indexable_video_message(message) -> bool:
-    if getattr(message, "video", None):
-        return True
-    document = getattr(message, "document", None)
-    if not document:
-        return False
-    mime_type = str(getattr(document, "mime_type", "") or "").lower()
-    file_name = str(getattr(document, "file_name", "") or "").lower()
-    return mime_type.startswith("video/") or os.path.splitext(file_name)[1] in _VIDEO_EXTENSIONS
+    """Backward-compatible name; now means any supported media attachment."""
+    return _message_media(message)[0] is not None
 
 
 # ── Index a single message ──
@@ -4128,17 +4388,18 @@ async def grp_index_message(message) -> bool:
     Index a video/document message from a group.
     Returns True if indexed successfully.
     """
-    # Only index video uploads (including video files sent as documents).
-    if not _is_indexable_video_message(message):
+    # Index supported media types while retaining their original Telegram file ID.
+    file_obj, media_kind = _message_media(message)
+    if not file_obj:
         return False
-    file_obj = message.video or message.document
 
     caption = message.caption or ""
     if not caption.strip():
-        # Try file name from document
-        caption = getattr(file_obj, "file_name", "") or ""
-    if not caption.strip():
-        return False
+        # Documents/audio/animation often carry a filename or audio title.
+        caption = (getattr(file_obj, "file_name", "") or
+                   getattr(file_obj, "title", "") or
+                   getattr(file_obj, "performer", "") or
+                   f"{str(media_kind).replace('_', ' ')} upload")
 
     parsed    = _parse_caption(caption)
     raw_title = parsed["clean_title"]
@@ -4158,7 +4419,7 @@ async def grp_index_message(message) -> bool:
         return False
 
     size_mb   = round(getattr(file_obj, "file_size", 0) / (1024 * 1024), 1) if getattr(file_obj, "file_size", 0) else 0.0
-    file_type = "video" if message.video else "document"
+    file_type = "video" if media_kind in ("video", "video_document", "video_note") else media_kind
 
     try:
         inserted = await asyncio.to_thread(
@@ -4567,7 +4828,7 @@ def _grp_direct_link(chat_id: int, message_id: int) -> str:
 
 # ── Group message handler (auto-index incoming files) ──
 async def grp_file_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Auto-index each new video from eligible groups/supergroups/channels.
+    """Auto-index supported media from eligible groups/supergroups/channels.
 
     Registered in handler group -1 so a conversation/catch-all handler cannot
     consume the update first. Telegram still must deliver the update to the bot.
@@ -4580,54 +4841,30 @@ async def grp_file_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # Log media metadata before source filtering so Group 2 delivery failures
     # can be distinguished from allow-list / parser / database failures.
     document = getattr(msg, "document", None)
-    video = getattr(msg, "video", None)
-    if video or document:
+    attachment, media_kind = _message_media(msg)
+    if attachment:
         print(
             f"[MEDIA-UPDATE] chat={chat_id} title={getattr(msg.chat, 'title', '')!r} "
-            f"type={chat_type} msg={msg.message_id} has_video={bool(video)} "
-            f"has_document={bool(document)} mime={getattr(document, 'mime_type', None)!r} "
-            f"filename={getattr(document, 'file_name', None)!r}"
+            f"type={chat_type} msg={msg.message_id} media={media_kind} "
+            f"mime={getattr(attachment, 'mime_type', None)!r} "
+            f"filename={getattr(attachment, 'file_name', None)!r}"
         )
     if not _group_is_watched(chat_id):
         print(f"[INDEX-SKIP] source_not_watched chat={chat_id} type={chat_type} msg={msg.message_id}")
         return
-    if not _is_indexable_video_message(msg):
-        if video or document:
-            print(
-                f"[INDEX-SKIP] unsupported_media chat={chat_id} msg={msg.message_id} "
-                f"mime={getattr(document, 'mime_type', None)!r} "
-                f"filename={getattr(document, 'file_name', None)!r}"
-            )
+    if not attachment:
         return
 
-    attachment = video or document
-    filename = getattr(attachment, "file_name", "") if attachment else ""
-    caption = (getattr(msg, "caption", None) or filename or "").strip()
+    filename = (getattr(attachment, "file_name", "") or
+                getattr(attachment, "title", "") or
+                getattr(attachment, "performer", ""))
+    caption = (getattr(msg, "caption", None) or filename or
+               f"{str(media_kind).replace('_', ' ')} upload").strip()
     print(
         f"[INDEX-INCOMING] chat={chat_id} title={getattr(msg.chat, 'title', '')!r} "
-        f"type={chat_type} msg={msg.message_id} media={'video' if msg.video else 'document'} "
+        f"type={chat_type} msg={msg.message_id} media={media_kind} "
         f"caption={caption[:140]!r}"
     )
-    if not caption:
-        print(f"[INDEX-SKIP] no_caption_or_filename chat={chat_id} msg={msg.message_id}")
-        # Tell the admin exactly why this media was not indexed. A title cannot
-        # be inferred safely from an opaque Telegram file_id.
-        if ADMIN_ID:
-            try:
-                await context.bot.send_message(
-                    chat_id=ADMIN_ID,
-                    text=(
-                        "⚠️ VIDEO RECEIVED BUT NOT INDEXED\n"
-                        f"Group: {getattr(msg.chat, 'title', '') or chat_id}\n"
-                        f"Group ID: {chat_id}\nMessage ID: {msg.message_id}\n"
-                        "Reason: no caption or document filename.\n"
-                        "Please add the movie/series title in the caption or filename."
-                    ),
-                )
-            except Exception as notify_error:
-                print(f"[INDEX-NOTIFY-FAILED] admin={ADMIN_ID} chat={chat_id} msg={msg.message_id}: {notify_error}")
-        return
-
     try:
         indexed = await grp_index_message(msg)
         if not indexed:
@@ -4649,7 +4886,7 @@ async def grp_file_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         details = title_rows[0] if title_rows else {}
         chat_title = getattr(msg.chat, "title", "") or str(chat_id)
         admin_text = (
-            "🆕 NEW VIDEO FOUND\n"
+            "🆕 NEW FILE FOUND\n"
             f"Group: {chat_title}\n"
             f"Group ID: {chat_id}\n"
             f"Message ID: {msg.message_id}\n"
@@ -4822,15 +5059,20 @@ async def _grp_send_one_file(context, chat_id, r: dict, serial_no: int = None, t
         return False
     caption = _grp_file_caption(r, serial_no=serial_no, total=total)
     try:
-        if r.get("file_type") == "video":
-            sent = await context.bot.send_video(
-                chat_id=chat_id, video=file_id, caption=caption, parse_mode="Markdown",
-            )
+        media_type = r.get("file_type") or "document"
+        if media_type == "video":
+            sent = await context.bot.send_video(chat_id=chat_id, video=file_id, caption=caption, parse_mode="Markdown")
+            _schedule_video_expiry(context.bot, sent, chat_id)
+        elif media_type == "animation":
+            await context.bot.send_animation(chat_id=chat_id, animation=file_id, caption=caption, parse_mode="Markdown")
+        elif media_type == "audio":
+            await context.bot.send_audio(chat_id=chat_id, audio=file_id, caption=caption, parse_mode="Markdown")
+        elif media_type == "voice":
+            await context.bot.send_voice(chat_id=chat_id, voice=file_id, caption=caption, parse_mode="Markdown")
+        elif media_type == "photo":
+            await context.bot.send_photo(chat_id=chat_id, photo=file_id, caption=caption, parse_mode="Markdown")
         else:
-            sent = await context.bot.send_document(
-                chat_id=chat_id, document=file_id, caption=caption, parse_mode="Markdown",
-            )
-        _schedule_video_expiry(context.bot, sent, chat_id)
+            await context.bot.send_document(chat_id=chat_id, document=file_id, caption=caption, parse_mode="Markdown")
         return True
     except Exception as e:
         print(f"⚠️ Send file_id failed: {e}")
@@ -4838,7 +5080,8 @@ async def _grp_send_one_file(context, chat_id, r: dict, serial_no: int = None, t
             sent = await context.bot.send_document(
                 chat_id=chat_id, document=file_id, caption=caption, parse_mode="Markdown",
             )
-            _schedule_video_expiry(context.bot, sent, chat_id)
+            if r.get("file_type") == "video":
+                _schedule_video_expiry(context.bot, sent, chat_id)
             return True
         except Exception:
             return False
@@ -7236,6 +7479,21 @@ async def admin_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
         reply_markup=InlineKeyboardMarkup(keyboard))
     asyncio.create_task(auto_delete(sent, 60))
 
+async def servers_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Direct admin shortcut for the in-bot persistent server manager."""
+    if not is_admin(update.effective_user.id):
+        await update.message.reply_text("⛔ Admin only.")
+        return
+    servers = load_servers()
+    text = "📡 *Server Manager (Neon saved)*\n━━━━━━━━━━━━━━━━━━\n\n"
+    keyboard = []
+    for i in range(1, 7):
+        item = servers[f"s{i}"]
+        text += f"*{i}.* _{item['name']}_\n`{item['url']}`\n\n"
+        keyboard.append([InlineKeyboardButton(f"✏️ S{i} — {item['name']}", callback_data=f"adm_edit_s{i}")])
+    keyboard.append([InlineKeyboardButton("🔄 Reset Default", callback_data="adm_reset")])
+    await update.message.reply_text(text, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(keyboard))
+
 async def adm_servers_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
@@ -7268,8 +7526,9 @@ async def adm_edit(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def adm_recv_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id): return ConversationHandler.END
     url = update.message.text.strip()
-    if not url.startswith("http"):
-        await update.message.reply_text("❌ Invalid URL. Try again or /cancel")
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        await update.message.reply_text("❌ Invalid URL. https://example.com format mein bhejo, ya /cancel")
         return W_URL
     context.user_data["new_url"] = url
     sk = context.user_data["editing_server"]
@@ -7286,11 +7545,16 @@ async def adm_recv_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
     sk      = context.user_data["editing_server"]
     loader  = await update.message.reply_text("💾 Saving...\n" + progress_bar(0, 3), parse_mode="Markdown")
     await animate_generic(loader, FRAMES["save"])
-    servers = load_json("servers", {k: v.copy() for k, v in DEFAULT_SERVERS.items()})
+    servers = load_servers()
     servers[sk]["url"]  = url
     servers[sk]["name"] = name
-    save_json("servers", servers)
-    bot_servers = servers
+    try:
+        bot_servers = save_servers(servers)
+    except Exception as exc:
+        try: await loader.delete()
+        except: pass
+        await update.message.reply_text(f"❌ Neon database mein save nahi hua: {exc}. Dobara try karo.")
+        return ConversationHandler.END
     try: await loader.delete()
     except: pass
     sent = await update.message.reply_text(
@@ -7557,9 +7821,12 @@ async def adm_reset(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await query.answer()
     if not is_admin(query.from_user.id): return
     global bot_servers
-    bot_servers = {k: v.copy() for k, v in DEFAULT_SERVERS.items()}
-    save_json("servers", bot_servers)
-    sent = await query.message.reply_text("🔄 *All 6 Servers Reset!* ✅", parse_mode="Markdown")
+    try:
+        bot_servers = save_servers({k: v.copy() for k, v in DEFAULT_SERVERS.items()})
+    except Exception as exc:
+        await query.message.reply_text(f"❌ Reset save nahi hua: {exc}")
+        return
+    sent = await query.message.reply_text("🔄 *All 6 Servers Reset to defaults!* ✅", parse_mode="Markdown")
     asyncio.create_task(auto_delete(sent, 60))
 
 async def adm_back(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -8912,6 +9179,7 @@ application.add_handler(CommandHandler("lang",         lang_cmd))
 application.add_handler(CommandHandler("mystats",      mystats_cmd))
 application.add_handler(CommandHandler("foryou",       foryou_cmd))
 application.add_handler(CommandHandler("admin",        admin_panel))
+application.add_handler(CommandHandler("servers",      servers_command))
 application.add_handler(CommandHandler("clean",        clean_cmd))
 application.add_handler(CommandHandler("leaderboard",  leaderboard_cmd))
 application.add_handler(CommandHandler("history",      history_cmd))
@@ -9069,7 +9337,8 @@ application.add_handler(CallbackQueryHandler(grp_direct_video_cb, pattern="^gv_"
 
 # ── Group file auto-indexer (video/document in watched groups) ──
 application.add_handler(MessageHandler(
-    (filters.VIDEO | filters.Document.ALL)
+    (filters.VIDEO | filters.ANIMATION | filters.AUDIO | filters.VOICE |
+     filters.VIDEO_NOTE | filters.PHOTO | filters.Document.ALL)
     & (filters.ChatType.GROUPS | filters.ChatType.CHANNEL),
     grp_file_handler,
 ), group=-1)
