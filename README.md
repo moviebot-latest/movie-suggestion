@@ -128,3 +128,11 @@ Run offline regression tests with `python -m unittest discover -s tests -v`.
 
 ### Series catalogue and episode matching (v13.1.4)
 Series metadata and season/episode lists are read from TMDB. Regular season totals are shown separately from Season 0 Specials/Bonus. If TMDB supplies an IMDb external ID, the series card includes an IMDb reference link. When `OMDB_API` is configured, selected regular seasons also compare the OMDb/IMDb episode count with TMDB. Telegram availability is checked against existing Turso `group_files` records using canonical and original series-title tokens, exact season/episode tags, and quality variants. Bonus/Special/Extra/OVA/BTS/Reunion/Aftershow/Behind-the-Scenes numbered files are parsed into Season 0. These changes do not delete or rebuild existing indexed records.
+
+
+## Render health endpoints
+
+- `GET /` returns HTTP 200 for Render's basic HTTP port check.
+- `GET /healthz` (or `/readyz`) returns HTTP 200 only when the python-telegram-bot application and polling updater are running; otherwise it returns HTTP 503. Configure UptimeRobot to monitor `/healthz` if you want to detect a stopped bot process, rather than only checking the web listener.
+- The HTTP server uses `ThreadingHTTPServer` so one slow monitor request cannot block other probes.
+- These endpoints do **not** keep a Render Free service awake. Render Free may sleep after inactivity; use an always-on paid service or a non-sleeping host for continuous 24/7 operation.

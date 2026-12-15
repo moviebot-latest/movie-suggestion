@@ -11,6 +11,8 @@ import threading
 import http.server
 import asyncio
 import calendar
+import csv
+import io
 from datetime import datetime, timedelta, timezone
 from typing import Optional, List
 from urllib.parse import urlparse, quote
@@ -229,10 +231,14 @@ def load_json(key, default=None):
                     con.close()
             if row and row[0]:
                 return json.loads(row[0])
+            # A genuinely missing key may be initialized. A failed read must
+            # never write defaults over existing persistent user data.
+            if row is None:
+                save_json(key, default)
+            return default.copy() if isinstance(default, dict) else default
         except Exception as e:
-            print(f"⚠️ load_json (remote DB) error [{key}]: {e}")
-        save_json(key, default)
-        return default.copy() if isinstance(default, dict) else default
+            print(f"⚠️ load_json (remote DB) error [{key}]: {e}; preserving stored data")
+            return default.copy() if isinstance(default, dict) else default
 
     fp = FILES[key]
     if os.path.exists(fp):
@@ -645,7 +651,7 @@ async def _video_expiry_worker(bot):
                 try:
                     warning_msg = await bot.send_message(
                         chat_id=chat_id,
-                        text="⚠️ This video will be deleted in 1 minute. Please save it if you want to keep it. ⌛⏳",
+                        text="⚠️ This file will be deleted in 1 minute. Please save it if you want to keep it. ⌛⏳",
                         reply_to_message_id=message_id,
                         allow_sending_without_reply=True,
                     )
@@ -5081,17 +5087,18 @@ async def _grp_send_one_file(context, chat_id, r: dict, serial_no: int = None, t
         media_type = r.get("file_type") or "document"
         if media_type == "video":
             sent = await context.bot.send_video(chat_id=chat_id, video=file_id, caption=caption, parse_mode="Markdown")
-            _schedule_video_expiry(context.bot, sent, chat_id)
         elif media_type == "animation":
-            await context.bot.send_animation(chat_id=chat_id, animation=file_id, caption=caption, parse_mode="Markdown")
+            sent = await context.bot.send_animation(chat_id=chat_id, animation=file_id, caption=caption, parse_mode="Markdown")
         elif media_type == "audio":
-            await context.bot.send_audio(chat_id=chat_id, audio=file_id, caption=caption, parse_mode="Markdown")
+            sent = await context.bot.send_audio(chat_id=chat_id, audio=file_id, caption=caption, parse_mode="Markdown")
         elif media_type == "voice":
-            await context.bot.send_voice(chat_id=chat_id, voice=file_id, caption=caption, parse_mode="Markdown")
+            sent = await context.bot.send_voice(chat_id=chat_id, voice=file_id, caption=caption, parse_mode="Markdown")
         elif media_type == "photo":
-            await context.bot.send_photo(chat_id=chat_id, photo=file_id, caption=caption, parse_mode="Markdown")
+            sent = await context.bot.send_photo(chat_id=chat_id, photo=file_id, caption=caption, parse_mode="Markdown")
         else:
-            await context.bot.send_document(chat_id=chat_id, document=file_id, caption=caption, parse_mode="Markdown")
+            sent = await context.bot.send_document(chat_id=chat_id, document=file_id, caption=caption, parse_mode="Markdown")
+        # Every delivered media/file type gets the same restart-safe 30-minute expiry.
+        _schedule_video_expiry(context.bot, sent, chat_id)
         return True
     except Exception as e:
         print(f"⚠️ Send file_id failed: {e}")
@@ -5099,8 +5106,7 @@ async def _grp_send_one_file(context, chat_id, r: dict, serial_no: int = None, t
             sent = await context.bot.send_document(
                 chat_id=chat_id, document=file_id, caption=caption, parse_mode="Markdown",
             )
-            if r.get("file_type") == "video":
-                _schedule_video_expiry(context.bot, sent, chat_id)
+            _schedule_video_expiry(context.bot, sent, chat_id)
             return True
         except Exception:
             return False
@@ -7765,21 +7771,59 @@ async def do_unban_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def adm_export_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
-    if not is_admin(query.from_user.id): return
-    users = load_json("users")
-    lines = ["ID,Name,Username,Joined,Searches,Points,Refs"]
-    for u in users.values():
-        lines.append(f"{u.get('id','')},{u.get('name','')},{u.get('username','')},{u.get('joined','')},{u.get('searches',0)},{u.get('points',0)},{u.get('refs',0)}")
-    export_path = "users_export.txt"
-    with open(export_path, "w") as f:
-        f.write("\n".join(lines))
-    with open(export_path, "rb") as doc_file:
-        await context.bot.send_document(
-            chat_id=query.from_user.id, document=doc_file,
-            caption=f"📤 *Users Export*\n`{len(users)}` total users",
-            parse_mode="Markdown")
-    sent = await query.message.reply_text("✅ *Export sent to your DM!*", parse_mode="Markdown")
-    asyncio.create_task(auto_delete(sent, 30))
+    if not is_admin(query.from_user.id):
+        return
+
+    try:
+        users = load_json("users")
+        if not isinstance(users, dict):
+            raise ValueError("Users store is not a valid object")
+
+        # Generate a standards-compliant CSV in memory (no shared temp filename,
+        # no concurrent-export collisions, and correct escaping for commas/newlines).
+        output = io.StringIO(newline="")
+        writer = csv.writer(output)
+        writer.writerow(["ID", "Name", "Username", "Joined", "Searches", "Points", "Refs"])
+        for uid, user in users.items():
+            user = user if isinstance(user, dict) else {}
+            values = [
+                user.get("id", uid), user.get("name", ""), user.get("username", ""),
+                user.get("joined", ""), user.get("searches", 0),
+                user.get("points", 0), user.get("refs", 0),
+            ]
+            # Prevent spreadsheet formula execution for user-controlled text.
+            safe_values = []
+            for value in values:
+                if isinstance(value, str) and value[:1] in ("=", "+", "-", "@"):
+                    value = "'" + value
+                safe_values.append(value)
+            writer.writerow(safe_values)
+
+        payload = ("\ufeff" + output.getvalue()).encode("utf-8")
+        document = io.BytesIO(payload)
+        document.name = f"cinebot_users_{now_ist().strftime('%Y%m%d_%H%M%S')}.csv"
+        export_message = await context.bot.send_document(
+            chat_id=query.from_user.id,
+            document=document,
+            filename=document.name,
+            caption=f"📤 Users Export — {len(users)} users",
+        )
+        _schedule_video_expiry(context.bot, export_message, query.from_user.id)
+        await query.message.reply_text("✅ User CSV export aapke Telegram DM mein bhej diya gaya hai.")
+    except Exception as exc:
+        logging.exception("User export failed")
+        error_name = type(exc).__name__
+        if error_name == "Forbidden":
+            message = (
+                "⚠️ Bot aapko DM nahi bhej pa raha. Pehle bot ka private chat open karke "
+                "/start bhejein, phir Export Users dobara click karein."
+            )
+        else:
+            message = f"❌ User export failed ({error_name}). Render logs check karein."
+        try:
+            await query.message.reply_text(message)
+        except Exception:
+            pass
 
 async def adm_logs_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -8175,12 +8219,13 @@ async def duplicate_preview_callback(update: Update, context: ContextTypes.DEFAU
                        f"🎞️ {item.get('file_name') or title}\\n"
                        f"Quality: {item.get('quality') or 'N/A'} | "
                        f"Language: {item.get('language') or 'N/A'}")
-            await context.bot.copy_message(
+            copied = await context.bot.copy_message(
                 chat_id=destination,
                 from_chat_id=int(item["chat_id"]),
                 message_id=int(item["message_id"]),
                 caption=caption[:1024],
             )
+            _schedule_video_expiry(context.bot, copied, destination)
             sent += 1
         except Exception as exc:
             failed.append(f"{item['chat_id']}:{item['message_id']} ({type(exc).__name__})")
@@ -8455,7 +8500,7 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "🛠 *Utility*\n"
         "🧹 /clean        — Delete your message\n"
         "❌ /cancel       — Cancel current action\n"
-        "⏳ Delivered indexed videos expire after 30 minutes (warning at 28 minutes)\n"
+        "⏳ Bot-delivered media/files expire after 30 minutes (warning at 29 minutes)\n"
         "🤖 Every delivered file includes @LatesttMoviebot link\n\n"
         "━━━━━━━━━━━━━━━━━━\n"
         "👑 *Admin Only*\n"
@@ -9433,41 +9478,75 @@ print(f"   Groq AI: {'✅' if GROQ_API else '❌'}")
 print(f"   Groq SDK: {'✅' if _groq_sdk_client else '❌ (pip install groq)'}")
 print(f"   TMDB: {'✅' if TMDB_API else '⚠️ optional'}")
 
-# ── Render port binder ──────────────────────────────────────────────
-# makes outbound calls to Telegram. Render's free "Web Service" tier,
-# though, expects something listening on $PORT and answering HTTP
-# requests; without that, Render's health check fails and it kills +
-# restarts the service on a loop even though the bot itself is fine.
-# This runs a tiny stdlib-only HTTP server in a background thread just
-# to satisfy that check — no Flask/uvicorn dependency needed.
+# ── Render HTTP health server ───────────────────────────────────────
+# Render needs an HTTP listener on $PORT. Keep / lightweight and always
+# available for platform routing. Use /healthz for an actual bot-readiness
+# check (Application + polling updater must both be running).
+# IMPORTANT: this endpoint does NOT prevent Render Free from sleeping.
+_HEALTH_SERVER = None
+_HEALTH_SERVER_LOCK = threading.Lock()
+
+
+def _bot_is_ready() -> bool:
+    try:
+        app = globals().get("application")
+        if app is None or not bool(getattr(app, "running", False)):
+            return False
+        updater = getattr(app, "updater", None)
+        return bool(updater and getattr(updater, "running", False))
+    except Exception:
+        return False
+
+
 def _start_render_port_binder():
+    global _HEALTH_SERVER
     port = int(os.getenv("PORT", "10000"))
 
     class _Health(http.server.BaseHTTPRequestHandler):
+        def _respond(self, body: bytes, status: int = 200):
+            self.send_response(status)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+
         def do_GET(self):
-            self.send_response(200)
-            self.send_header("Content-Type", "text/plain")
-            self.end_headers()
-            self.wfile.write(b"CineBot is running.")
+            path = urlparse(self.path).path
+            if path in ("/healthz", "/readyz"):
+                ready = _bot_is_ready()
+                self._respond(b"CineBot ready" if ready else b"CineBot starting or polling stopped", 200 if ready else 503)
+            else:
+                # Keep Render's basic HTTP port check independent of bot boot
+                # timing. Monitoring should use /healthz for readiness.
+                self._respond(b"CineBot service is online", 200)
+
         def do_HEAD(self):
-            # Uptime monitors (UptimeRobot etc.) commonly use HEAD instead of
-            # GET — without this, BaseHTTPRequestHandler's default response
-            # is 501 Not Implemented, which reads as "service down" to them.
-            self.send_response(200)
-            self.send_header("Content-Type", "text/plain")
-            self.end_headers()
-        def log_message(self, *args):
-            pass  # keep Render's log stream focused on the bot, not HTTP noise
+            path = urlparse(self.path).path
+            if path in ("/healthz", "/readyz"):
+                ready = _bot_is_ready()
+                self._respond(b"", 200 if ready else 503)
+            else:
+                self._respond(b"", 200)
+
+        def log_message(self, fmt, *args):
+            pass
 
     def _serve():
+        global _HEALTH_SERVER
         try:
-            server = http.server.HTTPServer(("0.0.0.0", port), _Health)
-            print(f"🌐 Render port binder listening on 0.0.0.0:{port}")
-            server.serve_forever()
-        except Exception as e:
-            print(f"⚠️ Render port binder failed to start: {e}")
+            server = http.server.ThreadingHTTPServer(("0.0.0.0", port), _Health)
+            server.daemon_threads = True
+            with _HEALTH_SERVER_LOCK:
+                _HEALTH_SERVER = server
+            print(f"🌐 Render HTTP health server listening on 0.0.0.0:{port}; readiness: /healthz")
+            server.serve_forever(poll_interval=0.5)
+        except Exception as exc:
+            print(f"⚠️ Render HTTP health server failed: {exc}")
 
-    threading.Thread(target=_serve, daemon=True).start()
+    threading.Thread(target=_serve, name="render-health-http", daemon=True).start()
+
 
 _start_render_port_binder()
 

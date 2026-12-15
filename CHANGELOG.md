@@ -1,3 +1,15 @@
+
+## v13.1.9 — Dark episode parsing regression + universal delivered-file expiry
+- Confirmed the `Dark S01 Episode-03` filename parses as title `Dark`, season 1, episode 3 (`S01E0003`); kept the regression test.
+- Applied the persistent 30-minute expiry to every indexed media type delivered by the file sender (video, document, animation, audio, voice, photo), plus duplicate-review copied previews and the admin CSV export.
+- Warning is sent at minute 29; expiry remains persisted in Turso and is processed by the background worker after Render restarts.
+- This only expires bot-delivered copies/messages. It does not delete the original indexed messages/files in source groups.
+## v13.1.8 — User export and Turso read-safety fixes
+- Fixed Export Users to generate a real UTF-8 CSV with proper quoting for commas/newlines and spreadsheet-formula protection.
+- Export is generated in memory (no shared temporary filename), and Telegram DM failures now show an actionable message instead of silently failing.
+- Critical data-safety fix: a transient Turso read error no longer writes default/empty JSON over existing persistent user/settings data. Defaults are initialized only when a key is genuinely absent.
+- No database schema migration, destructive reset, video deletion, or re-indexing is performed.
+
 ## v13.1.6 — Filename parsing fixes for serials and movies
 - Fixed Indian filename pattern `S01 Episode-03` (including hyphen/underscore/dot separators) so it is indexed as `S01E0003` instead of losing its episode number.
 - Improved release-metadata cleanup for `Dual Audio`, `Web Series`, `UnCut South Movie`, channel-quality labels and audio bitrates while retaining the actual movie/show title.
