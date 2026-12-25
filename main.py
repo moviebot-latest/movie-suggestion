@@ -692,51 +692,64 @@ WARN_BEFORE_SEC = 60 if DELETE_AFTER_SEC > 60 else DELETE_AFTER_SEC // 2
 def _duration_text(seconds: int) -> str:
     return f"{seconds // 60} minute" if seconds >= 60 else f"{seconds} second"
 
+RESUME_NOTICE_SEC = 120
+_last_warning_at = {}
+
 def _save_resume_item(chat_id: int, message_id: int, file_id: str, kind: str, caption: str):
     """Remember what was sent so the Resume button can send it again."""
     try:
         _db_grp_execute(
-            "INSERT INTO resume_items (chat_id, message_id, file_id, kind, caption) VALUES (?,?,?,?,?)",
+            "INSERT INTO resume_files (chat_id, message_id, file_id, kind, caption) VALUES (?,?,?,?,?)",
             (int(chat_id), int(message_id), file_id, kind, caption))
     except Exception as exc:
         print(f"[RESUME-SAVE-FAILED] {exc}")
 
 async def _offer_resume(bot, chat_id: int, message_id: int):
+    """One notice per deleted file, naming it. A used or offered row is tagged
+    with message_id = -id so it is never offered twice."""
     try:
         rows = await asyncio.to_thread(_db_grp_fetch,
-            "SELECT id FROM resume_items WHERE chat_id=? AND message_id=?", (chat_id, message_id))
-        if rows:
-            await bot.send_message(
-                chat_id=chat_id, text="🗑 File delete ho gayi. Dobara chahiye?",
-                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(
-                    "▶️ Resume", callback_data=f"again_{rows[0]['id']}")]]))
+            "SELECT id, caption FROM resume_files WHERE chat_id=? AND message_id=?", (chat_id, message_id))
+        if not rows:
+            return
+        item_id = rows[0]["id"]
+        lines = [l.strip() for l in re.sub(r"[*_`]", "", rows[0]["caption"] or "").splitlines() if l.strip()]
+        name = "\n".join(lines[:3])[:300] or "Video"
+        notice = await bot.send_message(
+            chat_id=chat_id, text=f"🗑 Ye file delete ho gayi:\n\n{name}\n\nDobara chahiye?",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("▶️ Resume", callback_data=f"rs_{item_id}")]]))
+        await asyncio.to_thread(_db_grp_execute,
+            "UPDATE resume_files SET message_id=? WHERE id=?", (-item_id, item_id))
+        asyncio.create_task(auto_delete(notice, RESUME_NOTICE_SEC))
     except Exception as exc:
         print(f"[RESUME-OFFER-FAILED] chat={chat_id}: {exc}")
 
 async def resume_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Send that one file again. Resent files are not saved, so no second notice."""
     query = update.callback_query
     chat_id = query.message.chat.id
-    rows = await asyncio.to_thread(_db_grp_fetch,
-        "SELECT file_id, kind, caption FROM resume_items WHERE id=? AND chat_id=?",
-        (int(query.data.split("_", 1)[1]), chat_id))
+    key = (chat_id, -int(query.data.split("_", 1)[1])) if query.data.startswith("rs_") else None
+    rows = key and await asyncio.to_thread(_db_grp_fetch,
+        "SELECT file_id, kind, caption FROM resume_files WHERE chat_id=? AND message_id=? ORDER BY id", key)
     if not rows:
-        await query.answer("File nahi mili, naam se dobara search karo.", show_alert=True); return
+        await query.answer("Ye button expire ho gaya. Naam se dobara search karo.", show_alert=True); return
+    # Claim the row first so a double tap cannot send it twice.
+    await asyncio.to_thread(_db_grp_execute, "DELETE FROM resume_files WHERE chat_id=? AND message_id=?", key)
     await query.answer("📤 Bhej raha hoon...")
-    item = rows[0]
-    send = getattr(context.bot, f"send_{item['kind']}")
-    for mode in ("Markdown", None):
-        try:
-            sent = await send(chat_id=chat_id, caption=item["caption"], parse_mode=mode,
-                              **{item["kind"]: item["file_id"]})
-        except Exception as exc:
-            print(f"[RESUME-SEND-FAILED] {exc}")
-            continue
-        _save_resume_item(chat_id, sent.message_id, item["file_id"], item["kind"], item["caption"])
-        _schedule_video_expiry(context.bot, sent, chat_id)
-        try: await query.message.delete()
-        except Exception: pass
-        return
-    await query.message.reply_text("❌ File nahi bhej paya. Naam se dobara search karo.")
+    try: await query.message.delete()
+    except Exception: pass
+    for item in rows:
+        send = getattr(context.bot, f"send_{item['kind']}")
+        for mode in ("Markdown", None):
+            try:
+                sent = await send(chat_id=chat_id, caption=item["caption"], parse_mode=mode,
+                                  **{item["kind"]: item["file_id"]})
+            except Exception as exc:
+                print(f"[RESUME-SEND-FAILED] {exc}")
+                continue
+            _schedule_video_expiry(context.bot, sent, chat_id)
+            break
+        await asyncio.sleep(0.5)
 
 def _schedule_video_expiry(bot, sent_message, chat_id: int):
     """Persist expiry so a Render restart does not silently lose the timer."""
@@ -767,13 +780,15 @@ async def _video_expiry_worker(bot):
             for row in due_warnings:
                 chat_id, message_id = int(row["chat_id"]), int(row["message_id"])
                 try:
-                    warning_msg = await bot.send_message(
-                        chat_id=chat_id,
-                        text=f"⚠️ Ye file {_duration_text(WARN_BEFORE_SEC)} mein delete ho jayegi. ⌛⏳",
-                        reply_to_message_id=message_id,
-                        allow_sending_without_reply=True,
-                    )
-                    asyncio.create_task(auto_delete(warning_msg, WARN_BEFORE_SEC))
+                    if time.time() - _last_warning_at.get(chat_id, 0) >= WARN_BEFORE_SEC:
+                        warning_msg = await bot.send_message(
+                            chat_id=chat_id,
+                            text=f"⚠️ Files {_duration_text(WARN_BEFORE_SEC)} mein delete ho jayengi. ⌛⏳",
+                            reply_to_message_id=message_id,
+                            allow_sending_without_reply=True,
+                        )
+                        _last_warning_at[chat_id] = time.time()
+                        asyncio.create_task(auto_delete(warning_msg, WARN_BEFORE_SEC))
                     await asyncio.to_thread(
                         _db_grp_execute,
                         "UPDATE delivered_video_expiries SET warned=1,last_error=NULL,warning_next_retry_at=0 "
@@ -806,12 +821,12 @@ async def _video_expiry_worker(bot):
                 chat_id, message_id = int(row["chat_id"]), int(row["message_id"])
                 try:
                     await bot.delete_message(chat_id=chat_id, message_id=message_id)
-                    await _offer_resume(bot, chat_id, message_id)
                     await asyncio.to_thread(
                         _db_grp_execute,
                         "DELETE FROM delivered_video_expiries WHERE chat_id=? AND message_id=?",
                         (chat_id, message_id),
                     )
+                    await _offer_resume(bot, chat_id, message_id)
                 except Exception as exc:
                     # Telegram reports an already-deleted message as BadRequest;
                     # that is a completed outcome, not a retryable failure.
@@ -822,6 +837,7 @@ async def _video_expiry_worker(bot):
                             "DELETE FROM delivered_video_expiries WHERE chat_id=? AND message_id=?",
                             (chat_id, message_id),
                         )
+                        await _offer_resume(bot, chat_id, message_id)
                         continue
                     attempts = await asyncio.to_thread(
                         _db_grp_fetch,
@@ -4130,7 +4146,7 @@ def _grp_init_db():
                 last_error TEXT,
                 PRIMARY KEY(chat_id, message_id)
             );
-            CREATE TABLE IF NOT EXISTS resume_items (
+            CREATE TABLE IF NOT EXISTS resume_files (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 chat_id INTEGER NOT NULL,
                 message_id INTEGER NOT NULL,
@@ -9760,7 +9776,7 @@ application.add_handler(CallbackQueryHandler(dorat_cb,       pattern="^dorat_"))
 
 # ── Group fallback callback ──
 application.add_handler(CallbackQueryHandler(grp_fallback_cb, pattern="^gfb_"))
-application.add_handler(CallbackQueryHandler(resume_cb, pattern=r"^again_\d+$"))
+application.add_handler(CallbackQueryHandler(resume_cb, pattern=r"^(rs|again)_\d+$"))
 
 # ── Group sample confirm/wrong callbacks ──
 application.add_handler(CallbackQueryHandler(grp_latest_button_cb, pattern="^gfl_"))
