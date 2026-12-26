@@ -36,6 +36,22 @@ from telegram.ext import (
 )
 from telegram.error import BadRequest, NetworkError
 from telegram.helpers import escape_markdown
+from telegram import CallbackQuery
+
+# A late button tap makes query.answer() fail and would stop the whole handler.
+# Ignore only that error, so the button's work still happens.
+_original_answer = CallbackQuery.answer
+
+async def _safe_answer(self, *args, **kwargs):
+    try:
+        return await _original_answer(self, *args, **kwargs)
+    except BadRequest as exc:
+        if "query is too old" not in str(exc).lower():
+            raise
+        print(f"[CALLBACK] late tap: {exc}")
+        return False
+
+CallbackQuery.answer = _safe_answer
 
 logging.basicConfig(level=logging.INFO)
 
@@ -622,6 +638,9 @@ async def access_gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def error_handler(update, context: ContextTypes.DEFAULT_TYPE):
     err = context.error
     logging.error("Handler error", exc_info=err)
+    harmless = ("query is too old", "message is not modified")
+    if isinstance(err, BadRequest) and any(t in str(err).lower() for t in harmless):
+        return  # late or repeated button tap: log it, don't alert the admin
     if ADMIN_ID and (isinstance(err, BadRequest) or not isinstance(err, NetworkError)):
         try:
             await context.bot.send_message(ADMIN_ID, f"⚠️ Bot error: {type(err).__name__}: {str(err)[:300]}")
