@@ -136,3 +136,12 @@ Series metadata and season/episode lists are read from TMDB. Regular season tota
 - `GET /healthz` (or `/readyz`) returns HTTP 200 only when the python-telegram-bot application and polling updater are running; otherwise it returns HTTP 503. Configure UptimeRobot to monitor `/healthz` if you want to detect a stopped bot process, rather than only checking the web listener.
 - The HTTP server uses `ThreadingHTTPServer` so one slow monitor request cannot block other probes.
 - These endpoints do **not** keep a Render Free service awake. Render Free may sleep after inactivity; use an always-on paid service or a non-sleeping host for continuous 24/7 operation.
+
+### Durable old-title reindex batches (latest audit patch)
+- `/reindextitles 50` previews the next 50 database rows after the last applied checkpoint.
+- `/reindextitles apply` applies the saved preview and advances the checkpoint in Turso.
+- Repeat `/reindextitles 50` then `/reindextitles apply` for each following batch; the next batch starts after the last applied row ID, not at row 1.
+- `/reindextitles status` shows the saved checkpoint and whether a preview is waiting.
+- `/reindextitles reset` resets only the reindex checkpoint; it does not delete index rows.
+- A preview must be applied before another batch can be generated. Pending changes and cursor survive a Render restart because they are stored in Turso.
+- Batch size accepts 1–200. The AI provider is optional; without `GROQ_API`, regex parsing is used.

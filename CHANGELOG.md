@@ -272,3 +272,10 @@
 - Added `/latest <series>` and a Latest Episode inline button. Both distinguish newest indexed upload from highest episode number and link to the original source message.
 - Added admin-only `/setepisode CHAT_ID MESSAGE_ID TITLE SEASON EPISODE` correction with a persistent audit trail; updates the existing Turso index row without re-indexing or touching source media.
 - Added the new commands to help and README.
+
+## Reindex reliability patch (2026-12-28)
+- Replaced process-memory-only reindex cursor and preview with a Turso-persisted checkpoint and pending preview.
+- Added `/reindextitles status`, `/reindextitles reset`, and configurable batch size (1–200).
+- Prevented generating a later batch while an earlier preview is still pending, avoiding skipped rows.
+- Preserved existing quality/language/year/episode values when the parser cannot recover a value from the filename.
+- Expanded episode-number parsing and manual `/setepisode` validation to six digits for long-running serials.
