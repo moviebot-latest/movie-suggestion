@@ -185,13 +185,18 @@ class _TursoConnWrapper:
         try:
             return self._real.execute(*args)
         except Exception as exc:
-            # Idle remote connections can expire ("stream not found"). Reconnect once.
+            # Remote connections can expire or drop. Start a fresh one.
             text = str(exc).lower()
-            if "stream not found" not in text and "stream expired" not in text:
+            if not any(t in text for t in ("stream not found", "stream expired", "connection closed")):
                 raise
-            print(f"[DB] stale Turso connection, reconnecting: {exc}")
+            print(f"[DB] Turso connection lost, reconnecting: {exc}")
             _turso_local.conn = None
             self._real = _get_turso_conn()
+            # A dropped write may already have been applied, so only reads are
+            # retried after "connection closed".
+            sql = str(args[0]).lstrip().upper() if args else ""
+            if "connection closed" in text and not sql.startswith("SELECT"):
+                raise
             return self._real.execute(*args)
     def close(self):
         # Connections are thread-local and reused by legacy DB call sites.
@@ -615,6 +620,11 @@ async def access_gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """One place for ban + maintenance, so no command or button can skip it."""
     user, chat = update.effective_user, update.effective_chat
     query, msg = update.callback_query, update.message
+    # Channel "direct messages" chats need a topic id on every reply; the bot
+    # does not serve them, so stop here instead of failing with BadRequest.
+    if chat and (getattr(chat, "is_direct_messages", None) is True
+                 or (getattr(chat, "api_kwargs", None) or {}).get("is_direct_messages") is True):
+        raise ApplicationHandlerStop
     if not user or not (query or msg) or is_admin(user.id):
         return
     private = bool(chat and chat.type == "private")
