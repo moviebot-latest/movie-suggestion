@@ -560,6 +560,8 @@ def get_user_lang(user_id):
     return users.get(str(user_id), {}).get("lang", "Any")
 
 def log_search(title, user_id):
+    if re.fullmatch(r"\W*(h+i+|he+y+|hel+o+|ok+|thanks?|thank you|namaste)\W*", str(title).strip(), re.I):
+        return  # a greeting is not a movie search
     data = load_json("searches")
     data[title] = data.get(title, 0) + 1
     save_json("searches", data)
@@ -2615,7 +2617,10 @@ async def start_btn_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
         'effective_user': query.from_user,
         'message':        query.message,
         'effective_chat': query.message.chat,
+        'effective_message': query.message,
+        'callback_query': query,
     })()
+    context.args = []  # button taps have no command arguments
     if   cmd == "trending":    await trending_cmd(fake_update, context)
     elif cmd == "random":      await random_cmd(fake_update, context)
     elif cmd == "upcoming":    await upcoming_cmd(fake_update, context)
@@ -8525,7 +8530,7 @@ async def adm_healerlog_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
         new_d = urlparse(e["new_url"] or "").netloc or (e["new_url"] or "")[:30]
         ts    = datetime.fromtimestamp(e["created_at"], tz=IST).strftime("%d %b, %I:%M %p")
         lines.append(
-            f"\n🔄 *{e['site_key']}* — `{e['status']}`\n"
+            f"\n🔄 {escape_markdown(str(e['server_name'] or e['server_key'] or '?'))} — `{e['status']}`\n"
             f"   ❌ `{old_d}`\n   ✅ `{new_d}`\n   ⏰ _{ts}_")
     lines.append("\n━━━━━━━━━━━━━━━━━━")
     sent = await query.message.reply_text("\n".join(lines), parse_mode="Markdown")
@@ -9243,6 +9248,7 @@ async def help_command_button_cb(update: Update, context: ContextTypes.DEFAULT_T
         "message": query.message,
         "callback_query": query,
     })()
+    context.args = []
     await handler(fake_update, context)
 
 
